@@ -1,0 +1,5 @@
+### Plugin Information ###
+plugin.name=TGS plain-text song format plugin
+plugin.description=Opens and saves songs in the TGS plain-text format (.tgs) - git-friendly, compact, diff-stable. See docs/TGS-GRAMMAR-v1.md.
+plugin.author=SeppoPakonen
+plugin.version=1.0

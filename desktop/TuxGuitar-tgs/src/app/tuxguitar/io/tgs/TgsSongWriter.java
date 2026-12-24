@@ -1,0 +1,403 @@
+package app.tuxguitar.io.tgs;
+
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.io.OutputStreamWriter;
+import java.nio.charset.StandardCharsets;
+import java.util.Iterator;
+import java.util.List;
+
+import app.tuxguitar.io.base.TGFileFormat;
+import app.tuxguitar.io.base.TGFileFormatException;
+import app.tuxguitar.io.base.TGSongWriter;
+import app.tuxguitar.io.base.TGSongWriterHandle;
+import app.tuxguitar.song.models.TGBeat;
+import app.tuxguitar.song.models.TGColor;
+import app.tuxguitar.song.models.TGDivisionType;
+import app.tuxguitar.song.models.TGDuration;
+import app.tuxguitar.song.models.effects.TGEffectBend;
+import app.tuxguitar.song.models.effects.TGEffectGrace;
+import app.tuxguitar.song.models.effects.TGEffectHarmonic;
+import app.tuxguitar.song.models.effects.TGEffectTremoloBar;
+import app.tuxguitar.song.models.effects.TGEffectTrill;
+import app.tuxguitar.song.models.effects.TGEffectTremoloPicking;
+import app.tuxguitar.song.models.TGMeasure;
+import app.tuxguitar.song.models.TGMarker;
+import app.tuxguitar.song.models.TGMeasureHeader;
+import app.tuxguitar.song.models.TGNote;
+import app.tuxguitar.song.models.TGNoteEffect;
+import app.tuxguitar.song.models.TGSong;
+import app.tuxguitar.song.models.TGString;
+import app.tuxguitar.song.models.TGTempo;
+import app.tuxguitar.song.models.TGTimeSignature;
+import app.tuxguitar.song.models.TGTrack;
+import app.tuxguitar.song.models.TGVoice;
+
+/**
+ * Writer for the TGS plain-text song format (docs/TGS-GRAMMAR-v1.md).
+ * Deterministic and diff-stable: defaults omitted, one entity per line.
+ */
+public class TgsSongWriter implements TGSongWriter {
+
+	public static final TGFileFormat FILE_FORMAT = new TGFileFormat("TuxGuitar Plain Text", "application/x-tuxguitar-tgs", new String[]{ "tgs" });
+
+	private BufferedWriter writer;
+	// USQ of 120 BPM (microseconds per quarter): treat as implicit default so it is not emitted
+	private long lastTempo = 500000L;
+
+	public TgsSongWriter() {
+		super();
+	}
+
+	public TGFileFormat getFileFormat(){
+		return FILE_FORMAT;
+	}
+
+	public void write(TGSongWriterHandle handle) throws TGFileFormatException {
+		try{
+			this.writer = new BufferedWriter(new OutputStreamWriter(handle.getOutputStream(), StandardCharsets.UTF_8));
+			this.lastTempo = 500000L;
+			writeSong(handle.getSong());
+			this.writer.flush();
+		}catch(Throwable throwable){
+			throw new TGFileFormatException(throwable);
+		}
+	}
+
+	private void line(String text) throws IOException {
+		this.writer.write(text);
+		this.writer.newLine();
+	}
+
+	private void value(String key, String val){
+		if(val != null && val.length() > 0){
+			try{
+				line(key + ":" + val);
+			}catch(IOException e){
+				throw new RuntimeException(e);
+			}
+		}
+	}
+
+	private void writeSong(TGSong song) throws IOException {
+		line(TgsGrammar.MAGIC + " " + TgsGrammar.FORMAT_VERSION);
+
+		value("title", song.getName());
+		value("author", song.getAuthor());
+		value("artist", song.getArtist());
+		value("album", song.getAlbum());
+		value("date", song.getDate());
+		value("copyright", song.getCopyright());
+		value("writer", song.getWriter());
+		value("transcriber", song.getTranscriber());
+		value("comments", song.getComments());
+
+		int tracks = song.countTracks();
+		for(int i = 0 ; i < tracks ; i ++ ){
+			writeTrack(song.getTrack(i), i);
+		}
+	}
+
+	private void writeTrack(TGTrack track, int index) throws IOException {
+		line("track" + index + ":");
+
+		StringBuilder props = new StringBuilder();
+		appendProp(props, "name", track.getName());
+		TGColor color = track.getColor();
+		if(color != null){
+			appendPropRaw(props, "color", String.format("%02x%02x%02x", color.getR(), color.getG(), color.getB()));
+		}
+		if(track.isSolo()){
+			appendPropRaw(props, "solo", "1");
+		}
+		if(track.isMute()){
+			appendPropRaw(props, "mute", "1");
+		}
+		if(track.isPercussion()){
+			appendPropRaw(props, "drums", "1");
+		}
+		int channelId = track.getChannelId();
+		if(channelId >= 0){
+			appendPropRaw(props, "chan", String.valueOf(channelId));
+		}
+		if(track.getMaxFret() != TGTrack.DEFAULT_MAX_FRET){
+			appendPropRaw(props, "frets", String.valueOf(track.getMaxFret()));
+		}
+		line("  props:" + props);
+
+		writeStrings(track);
+
+		Iterator<TGMeasure> measures = track.getMeasures();
+		int m = 0;
+		while(measures.hasNext()){
+			writeMeasure(measures.next(), m);
+			m ++;
+		}
+	}
+
+	private void appendProp(StringBuilder sb, String key, String val){
+		if(val != null && val.length() > 0){
+			appendPropRaw(sb, key, val);
+		}
+	}
+
+	private void appendPropRaw(StringBuilder sb, String key, String val){
+		if(sb.length() > 0){
+			sb.append(",");
+		}
+		String cell = TgsGrammar.row(val);
+		sb.append(key).append(":").append(cell);
+	}
+
+	private void writeStrings(TGTrack track) throws IOException {
+		List<TGString> strings = track.getStrings();
+		if(strings == null || strings.isEmpty()){
+			return;
+		}
+		// Emit explicit rows only when tunings differ from standard EADGBE pitches;
+		// otherwise absence means implicit standard tuning.
+		boolean allStandard = strings.size() == STANDARD_TUNING.length;
+		if(allStandard){
+			for(int i = 0 ; i < strings.size() ; i ++ ){
+				if(strings.get(i).getValue() != STANDARD_TUNING[i]){
+					allStandard = false;
+					break;
+				}
+			}
+		}
+		if(allStandard){
+			return;
+		}
+		StringBuilder sb = new StringBuilder();
+		for(int i = 0 ; i < strings.size() ; i ++ ){
+			if(i > 0){
+				sb.append(";");
+			}
+			sb.append(strings.get(i).getNumber()).append("=").append(strings.get(i).getValue());
+		}
+		line("  str:" + sb);
+	}
+
+	private static final int[] STANDARD_TUNING = new int[]{ 40, 45, 50, 55, 59, 64 }; // E2 A2 D3 G3 B3 E4 (MIDI-style pitches)
+
+	private void writeMeasure(TGMeasure measure, int index) throws IOException {
+		StringBuilder header = new StringBuilder();
+
+		TGTimeSignature ts = measure.getTimeSignature();
+		if(ts != null){
+			header.append("time:").append(ts.getNumerator()).append("/").append(ts.getDenominator().getValue());
+		}
+		TGTempo tempo = measure.getTempo();
+		if(tempo != null && tempo.getInUSQ() != this.lastTempo){
+			this.lastTempo = tempo.getInUSQ();
+			if(header.length() > 0){
+				header.append(",");
+			}
+			header.append("tempo:").append(tempo.getInUSQ());
+		}
+		if(measure.isRepeatOpen()){
+			appendHeaderPart(header, "rep:o");
+		}
+		if(measure.getRepeatClose() > 0){
+			appendHeaderPart(header, "rep:c" + measure.getRepeatClose());
+		}
+		TGMarker marker = measure.getMarker();
+		if(marker != null && marker.getTitle() != null && marker.getTitle().length() > 0){
+			appendHeaderPart(header, "marker:" + TgsGrammar.row(marker.getTitle()));
+		}
+		if(measure.getTripletFeel() != TGMeasureHeader.TRIPLET_FEEL_NONE){
+			appendHeaderPart(header, "feel:t" + measure.getTripletFeel());
+		}
+
+		List<TGBeat> beats = measure.getBeats();
+		boolean hasContent = beats != null && !beats.isEmpty();
+		if(header.length() == 0 && !hasContent){
+			return; // empty measure at inherited state: nothing to say
+		}
+		String suffix = header.length() > 0 ? " " + header : "";
+		line("  meas" + (index + 1) + ":" + suffix);
+
+		writeBeats(measure, beats);
+	}
+
+	private void appendHeaderPart(StringBuilder sb, String part){
+		if(sb.length() > 0){
+			sb.append(",");
+		}
+		sb.append(part);
+	}
+
+	private void writeBeats(TGMeasure measure, List<TGBeat> beats) throws IOException {
+		int b = 1;
+		for(int bi = 0 ; bi < beats.size() ; bi ++ ){
+			TGBeat beat = beats.get(bi);
+			StringBuilder rows = new StringBuilder();
+			for(int v = 0 ; v < TGBeat.MAX_VOICES ; v ++ ){
+				TGVoice voice = beat.getVoice(v);
+				if(voice == null || voice.countNotes() == 0){
+					continue;
+				}
+				for(int n = 0 ; n < voice.countNotes() ; n ++ ){
+					TGNote note = voice.getNote(n);
+					if(rows.length() > 0){
+						rows.append("\n");
+					}
+					rows.append("    ")
+						.append(TgsGrammar.row(
+							positionOf(measure, beat, b),
+							v,
+							note.getString() > 0 ? note.getString() : "-",
+							note.getValue(),
+							formatDuration(voice.getDuration()),
+							formatEffects(note.getEffect())
+						));
+				}
+			}
+			if(rows.length() > 0){
+				line("  notes" + b + "{beat,voice,string,value,dur,eff}:");
+				this.writer.write(rows.toString());
+				this.writer.newLine();
+			}
+			b ++;
+		}
+	}
+
+	/** Beat position in quarter-note units from the measure start, max 3 decimals. */
+	private String positionOf(TGMeasure measure, TGBeat beat, int fallbackIndex){
+		long delta = beat.getPreciseStart() - measure.getPreciseStart();
+		if(delta < 0){
+			return String.valueOf(fallbackIndex); // uninitialized synthetic model guard
+		}
+		long unit = TGDuration.QUARTER_TIME;
+		long whole = delta / unit;
+		long frac = (delta % unit) * 1000 / unit;
+		if(frac == 0){
+			return String.valueOf(whole);
+		}
+		String digits = String.format("%03d", frac);
+		while(digits.length() > 1 && digits.endsWith("0")){
+			digits = digits.substring(0, digits.length() - 1);
+		}
+		return whole + "." + digits;
+	}
+
+	private String formatDuration(TGDuration duration){
+		if(duration == null){
+			return "-";
+		}
+		StringBuilder sb = new StringBuilder();
+		int value = duration.getValue();
+		if(value == TGDuration.WHOLE || value == TGDuration.HALF || value == TGDuration.QUARTER
+			|| value == TGDuration.EIGHTH || value == TGDuration.SIXTEENTH || value == TGDuration.THIRTY_SECOND
+			|| value == TGDuration.SIXTY_FOURTH){
+			sb.append("1/").append(value); // numerator always 1 in this encoding family
+		}else{
+			sb.append(value); // unusual index: emit raw, round-trips exactly
+		}
+		if(duration.isDotted()){
+			sb.append(".");
+		}
+		if(duration.isDoubleDotted()){
+			sb.append("..");
+		}
+		TGDivisionType division = duration.getDivision();
+		if(division != null && !division.isEqual(TGDivisionType.NORMAL)){
+			sb.append(" t:").append(division.getEnters()).append(":").append(division.getTimes());
+		}
+		return sb.toString();
+	}
+
+	private String formatEffects(TGNoteEffect effect){
+		if(effect == null){
+			return "-";
+		}
+		StringBuilder sb = new StringBuilder();
+		appendCode(sb, effect.isVibrato() ? "tv" : null);
+		appendCode(sb, effect.isSlide() ? "sl" : null);
+		appendCode(sb, effect.isHammer() ? "hm" : null);
+		appendCode(sb, effect.isDeadNote() ? "dh" : null);
+		appendCode(sb, effect.isGhostNote() ? "gh" : null);
+		appendCode(sb, effect.isHeavyAccentuatedNote() ? "aA" : (effect.isAccentuatedNote() ? "ac" : null));
+		appendCode(sb, effect.isPalmMute() ? "pm" : null);
+		appendCode(sb, effect.isStaccato() ? "st" : null);
+		appendCode(sb, effect.isTapping() ? "tt" : null);
+		appendCode(sb, effect.isSlapping() ? "sp" : null);
+		appendCode(sb, effect.isPopping() ? "pp" : null);
+		appendCode(sb, effect.isFadeIn() ? "fi" : null);
+		appendCode(sb, effect.isLetRing() ? "lr" : null);
+		// tie-to-next lives on TGNote itself (isTiedNote marks incoming ties only in this model version)
+
+		TGEffectBend bend = effect.getBend();
+		if(bend != null && !bend.getPoints().isEmpty()){
+			StringBuilder pts = new StringBuilder();
+			Iterator<TGEffectBend.BendPoint> it = bend.getPoints().iterator();
+			while(it.hasNext()){
+				TGEffectBend.BendPoint p = it.next();
+				if(pts.length() > 0){
+					pts.append("|");
+				}
+				pts.append(p.getPosition()).append(":").append(p.getValue());
+			}
+			appendCode(sb, "bn[" + pts + "]");
+		}
+		TGEffectTremoloBar bar = effect.getTremoloBar();
+		if(bar != null && !bar.getPoints().isEmpty()){
+			StringBuilder pts = new StringBuilder();
+			Iterator<TGEffectTremoloBar.TremoloBarPoint> it = bar.getPoints().iterator();
+			while(it.hasNext()){
+				TGEffectTremoloBar.TremoloBarPoint p = it.next();
+				if(pts.length() > 0){
+					pts.append("|");
+				}
+				pts.append(p.getPosition()).append(":").append(p.getValue() + TGEffectTremoloBar.MAX_VALUE_LENGTH);
+			}
+			appendCode(sb, "tb[" + pts + "]");
+		}
+		TGEffectHarmonic harmonic = effect.getHarmonic();
+		if(harmonic != null){
+			if(harmonic.getType() == TGEffectHarmonic.TYPE_NATURAL){
+				appendCode(sb, "hb:0");
+			}else{
+				appendCode(sb, "hb:" + harmonic.getType() + ":" + harmonic.getData());
+			}
+		}
+		TGEffectGrace grace = effect.getGrace();
+		if(grace != null){
+			StringBuilder g = new StringBuilder("gr[");
+			if(grace.isDead()){
+				g.append("d");
+			}
+			if(grace.isOnBeat()){
+				g.append("b");
+			}
+			g.append("]").append(grace.getFret()).append(":")
+				.append(grace.getDuration()).append(":")
+				.append(grace.getDynamic()).append(":")
+				.append(grace.getTransition());
+			appendCode(sb, g.toString());
+		}
+		TGEffectTrill trill = effect.getTrill();
+		if(trill != null){
+			appendCode(sb, "tr[" + trill.getFret() + ":" + trill.getDuration().getValue() + "]");
+		}
+		TGEffectTremoloPicking picking = effect.getTremoloPicking();
+		if(picking != null){
+			appendCode(sb, "tp:" + picking.getDuration().getValue());
+		}
+
+		if(sb.length() == 0){
+			return "-";
+		}
+		return sb.toString();
+	}
+
+	private void appendCode(StringBuilder sb, String code){
+		if(code == null){
+			return;
+		}
+		if(sb.length() > 0){
+			sb.append(";");
+		}
+		sb.append(code);
+	}
+}

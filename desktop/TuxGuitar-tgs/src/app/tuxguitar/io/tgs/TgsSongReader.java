@@ -1,0 +1,455 @@
+package app.tuxguitar.io.tgs;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
+
+import app.tuxguitar.io.base.TGFileFormat;
+import app.tuxguitar.io.base.TGFileFormatException;
+import app.tuxguitar.io.base.TGSongReader;
+import app.tuxguitar.io.base.TGSongReaderHandle;
+import app.tuxguitar.song.factory.TGFactory;
+import app.tuxguitar.song.models.TGBeat;
+import app.tuxguitar.song.models.TGDuration;
+import app.tuxguitar.song.models.TGMeasure;
+import app.tuxguitar.song.models.TGMeasureHeader;
+import app.tuxguitar.song.models.TGMarker;
+import app.tuxguitar.song.models.TGNote;
+import app.tuxguitar.song.models.TGNoteEffect;
+import app.tuxguitar.song.models.TGSong;
+import app.tuxguitar.song.models.TGString;
+import app.tuxguitar.song.models.TGTempo;
+import app.tuxguitar.song.models.TGTimeSignature;
+import app.tuxguitar.song.models.TGTrack;
+import app.tuxguitar.song.models.effects.TGEffectBend;
+import app.tuxguitar.song.models.effects.TGEffectGrace;
+import app.tuxguitar.song.models.effects.TGEffectHarmonic;
+import app.tuxguitar.song.models.effects.TGEffectTremoloBar;
+import app.tuxguitar.song.models.effects.TGEffectTrill;
+import app.tuxguitar.song.models.effects.TGEffectTremoloPicking;
+
+/**
+ * Reader for the TGS plain-text song format (docs/TGS-GRAMMAR-v1.md).
+ * Two-phase: parses all statements into lightweight records first, then builds the
+ * song model once the full measure-header list is known (headers are song-global,
+ * exactly like TEF semantics). Unknown keys are skipped (forward compatibility).
+ */
+public class TgsSongReader implements TGSongReader {
+
+	private static class NoteRow {
+		String beatPosition;
+		int voice;
+		int string; // 0 = none
+		int value;
+		String durationText;
+		String effects;
+	}
+
+	private static class MeasureData {
+		List<String> headerParts = new ArrayList<String>();
+		List<List<NoteRow>> beatRows = new ArrayList<List<NoteRow>>();
+	}
+
+	private static class TrackData {
+		List<String> propParts = new ArrayList<String>();
+		List<String> strParts = new ArrayList<String>();
+		List<MeasureData> measures = new ArrayList<MeasureData>();
+	}
+
+	public TGFileFormat getFileFormat(){
+		return TgsSongWriter.FILE_FORMAT;
+	}
+
+	public void read(TGSongReaderHandle handle) throws TGFileFormatException {
+		try{
+			BufferedReader reader = new BufferedReader(new InputStreamReader(handle.getInputStream(), StandardCharsets.UTF_8));
+			TGFactory factory = handle.getFactory();
+
+			TGSong song = factory.newSong();
+			List<TrackData> tracks = new ArrayList<TrackData>();
+			TrackData currentTrack = null;
+			MeasureData currentMeasure = null;
+			boolean inNotesHeader = false;
+			List<NoteRow> currentBeatRows = null;
+			int currentBeatIndex = -1;
+
+			String line;
+			while((line = reader.readLine()) != null){
+				if(line.length() == 0 || line.trim().length() == 0 || line.startsWith("#")){
+					continue;
+				}
+				if(line.startsWith(TgsGrammar.MAGIC)){
+					int version = TgsGrammar.parseInt(line.substring(TgsGrammar.MAGIC.length()).trim(), -1);
+					if(version > TgsGrammar.FORMAT_VERSION){
+						throw new TGFileFormatException("Unsupported TGS version: " + version);
+					}
+					continue;
+				}
+
+				String trimmed = line.trim();
+				String indent = line.substring(0, line.length() - trimmed.length());
+
+				if(trimmed.startsWith("track") && Character.isDigit(trimmed.charAt(5)) && trimmed.endsWith(":")){
+					currentTrack = new TrackData();
+					tracks.add(currentTrack);
+					currentMeasure = null;
+					continue;
+				}
+				if(currentTrack == null){
+					readMeta(song, trimmed);
+					continue;
+				}
+				if(indent.length() < 2){
+					readMeta(song, trimmed);
+					continue;
+				}
+
+				if(trimmed.startsWith("props:")){
+					splitProps(currentTrack.propParts, trimmed.substring(6));
+					continue;
+				}
+				if(trimmed.startsWith("str:")){
+					currentTrack.strParts.add(trimmed.substring(4));
+					continue;
+				}
+				if(trimmed.startsWith("meas") && trimmed.contains(":")){
+					int colon = trimmed.indexOf(':');
+					MeasureData md = new MeasureData();
+					String headerPart = trimmed.substring(colon + 1).trim();
+					if(headerPart.length() > 0){
+						splitProps(md.headerParts, headerPart);
+					}
+					currentTrack.measures.add(md);
+					currentMeasure = md;
+					currentBeatRows = null;
+					inNotesHeader = false;
+					continue;
+				}
+				if(currentMeasure != null && trimmed.startsWith("notes") && trimmed.contains("{")){
+					currentBeatIndex ++;
+					while(currentMeasure.beatRows.size() <= currentBeatIndex){
+						currentMeasure.beatRows.add(new ArrayList<NoteRow>());
+					}
+					currentBeatRows = currentMeasure.beatRows.get(currentBeatIndex);
+					inNotesHeader = true;
+					continue;
+				}
+				if(inNotesHeader && currentBeatRows != null && !trimmed.contains("{") && !trimmed.endsWith(":")){
+					// data rows are CSV cells only while a notes block header was just seen
+					List<String> cells = TgsGrammar.split(stripComment(trimmed));
+					if(cells.size() >= 5){
+						NoteRow row = new NoteRow();
+						row.beatPosition = cells.get(0);
+						row.voice = TgsGrammar.parseInt(cells.get(1), 0);
+						row.string = "-".equals(cells.get(2)) ? 0 : TgsGrammar.parseInt(cells.get(2), 0);
+						row.value = "-".equals(cells.get(3)) ? 0 : TgsGrammar.parseInt(cells.get(3), 0);
+						row.durationText = cells.get(4);
+						row.effects = cells.size() > 5 ? cells.get(5) : "-";
+						currentBeatRows.add(row);
+					}
+					continue;
+				}
+				// unknown statement inside a track block: skip (forward compatible)
+			}
+
+			buildSong(factory, song, tracks);
+			handle.setSong(song);
+		}catch(Exception e){
+			throw new TGFileFormatException(e);
+		}
+	}
+
+	private String stripComment(String value){
+		int hash = value.indexOf('#');
+		return hash >= 0 ? value.substring(0, hash) : value;
+	}
+
+	private void splitProps(List<String> target, String text){
+		for(String part : TgsGrammar.split(text)){
+			if(part.length() > 0){
+				target.add(part);
+			}
+		}
+	}
+
+	private void readMeta(TGSong song, String line){
+		if(line.startsWith("title:")){
+			song.setName(unquote(line.substring(6)));
+		}else if(line.startsWith("author:")){
+			song.setAuthor(unquote(line.substring(7)));
+		}else if(line.startsWith("artist:")){
+			song.setArtist(unquote(line.substring(7)));
+		}else if(line.startsWith("album:")){
+			song.setAlbum(unquote(line.substring(6)));
+		}else if(line.startsWith("date:")){
+			song.setDate(unquote(line.substring(5)));
+		}else if(line.startsWith("copyright:")){
+			song.setCopyright(unquote(line.substring(10)));
+		}else if(line.startsWith("writer:")){
+			song.setWriter(unquote(line.substring(7)));
+		}else if(line.startsWith("transcriber:")){
+			song.setTranscriber(unquote(line.substring(12)));
+		}else if(line.startsWith("comments:")){
+			song.setComments(unquote(line.substring(9)));
+		}
+	}
+
+	private String unquote(String value){
+		String trimmed = value.trim();
+		if(trimmed.length() >= 2 && trimmed.startsWith("\"") && trimmed.endsWith("\"")){
+			return trimmed.substring(1, trimmed.length() - 1).replace("\"\"", "\"");
+		}
+		return trimmed;
+	}
+
+	private void buildSong(TGFactory factory, TGSong song, List<TrackData> tracks) throws TGFileFormatException {
+		// Phase A: song-global measure headers from every meas block's declared parts.
+		int headerCount = 0;
+		for(TrackData trackData : tracks){
+			headerCount = Math.max(headerCount, trackData.measures.size());
+		}
+		List<TGMeasureHeader> headers = new ArrayList<TGMeasureHeader>();
+		long start = TGDuration.QUARTER_TIME;
+		for(int m = 0 ; m < headerCount ; m ++ ){
+			TGMeasureHeader header = factory.newHeader();
+			header.setNumber(m + 1);
+			header.setStart(start);
+			song.addMeasureHeader(header);
+			headers.add(header);
+
+			MeasureData md = findMeasureData(tracks, m);
+			if(md != null){
+				applyHeaderParts(factory, header, md.headerParts);
+			}
+			start += header.getLength();
+		}
+
+		// Phase B: tracks.
+		for(int t = 0 ; t < tracks.size() ; t ++ ){
+			TrackData td = tracks.get(t);
+			TGTrack track = factory.newTrack();
+			track.setNumber(t + 1);
+			song.addTrack(track);
+			applyTrackProps(factory, track, td.propParts);
+
+			for(int m = 0 ; m < headers.size() ; m ++ ){
+				TGMeasure measure = factory.newMeasure(headers.get(m));
+				MeasureData md = findMeasureData(tracks, m);
+				if(md != null){
+					fillBeats(factory, measure, md);
+				}
+				track.addMeasure(measure);
+			}
+			applyStrings(factory, track, td.strParts);
+		}
+	}
+
+	private MeasureData findMeasureData(List<TrackData> tracks, int measureIndex){
+		for(TrackData td : tracks){
+			if(measureIndex < td.measures.size()){
+				return td.measures.get(measureIndex);
+			}
+		}
+		return null;
+	}
+
+	private void applyHeaderParts(TGFactory factory, TGMeasureHeader header, List<String> parts){
+		for(String part : parts){
+			if(part.startsWith("time:")){
+				String[] xy = part.substring(5).split("/");
+				TGTimeSignature ts = header.getTimeSignature();
+				ts.setNumerator(TgsGrammar.parseInt(xy[0], 4));
+				ts.getDenominator().setValue(TgsGrammar.parseInt(xy.length > 1 ? xy[1] : "4", 4));
+			}else if(part.startsWith("tempo:")){
+				TGTempo tempo = header.getTempo();
+				tempo.setValueBase(TgsGrammar.parseInt(part.substring(6), 500000), 1, false);
+			}else if(part.startsWith("marker:")){
+				TGMarker marker = header.getMarker();
+				if(marker == null){
+					marker = factory.newMarker();
+					header.setMarker(marker);
+				}
+				marker.setTitle(unquote(part.substring(7)));
+			}else if(part.startsWith("rep:o")){
+				header.setRepeatOpen(true);
+			}else if(part.startsWith("rep:c")){
+				header.setRepeatClose(TgsGrammar.parseInt(part.substring(5), -1));
+			}else if(part.startsWith("feel:t")){
+				header.setTripletFeel(TgsGrammar.parseInt(part.substring(6), TGMeasureHeader.TRIPLET_FEEL_NONE));
+			}
+			// unknown header parts ignored
+		}
+	}
+
+	private void applyTrackProps(TGFactory factory, TGTrack track, List<String> parts){
+		for(String part : parts){
+			int colon = part.indexOf(':');
+			if(colon < 0){
+				continue;
+			}
+			String key = part.substring(0, colon);
+			String val = unquote(part.substring(colon + 1));
+			if(key.equals("name")){
+				track.setName(val);
+			}else if(key.equals("solo")){
+				track.setSolo(!"0".equals(val));
+			}else if(key.equals("mute")){
+				track.setMute(!"0".equals(val));
+			}else if(key.equals("drums")){
+				// percussion flag lives on channel configuration in this model version; noted, skipped
+			}else if(key.equals("chan")){
+				track.setChannelId(TgsGrammar.parseInt(val, track.getChannelId()));
+			}else if(key.equals("color")){
+				if(val.length() == 6){
+					TGColorHolder.apply(track, val);
+				}
+			}
+			// frets: informational (derived from content); ignored on load
+		}
+	}
+
+	private static class TGColorHolder {
+		static void apply(TGTrack track, String hex){
+			try{
+				int r = Integer.parseInt(hex.substring(0, 2), 16);
+				int g = Integer.parseInt(hex.substring(2, 4), 16);
+				int b = Integer.parseInt(hex.substring(4, 6), 16);
+				app.tuxguitar.song.models.TGColor color = track.getColor();
+				color.setR(r);
+				color.setG(g);
+				color.setB(b);
+			}catch(Exception e){
+				System.err.println("tgs: bad color value " + hex);
+			}
+		}
+	}
+
+	private void applyStrings(TGFactory factory, TGTrack track, List<String> parts){
+		if(parts.isEmpty()){
+			return; // implicit standard tuning; nothing to restore explicitly here
+		}
+		for(String part : parts){
+			for(String entry : part.split(";")){
+				int eq = entry.indexOf('=');
+				if(eq < 0){
+					continue;
+				}
+				int number = TgsGrammar.parseInt(entry.substring(0, eq), 0);
+				int value = TgsGrammar.parseInt(entry.substring(eq + 1), 0);
+				while(track.getStrings().size() < number){
+					TGString str = factory.newString();
+					track.getStrings().add(str);
+				}
+				TGString str = track.getStrings().get(number - 1);
+				str.setNumber(number);
+				str.setValue(value);
+			}
+		}
+	}
+
+	private void fillBeats(TGFactory factory, TGMeasure measure, MeasureData md){
+		for(int b = 0 ; b < md.beatRows.size() ; b ++ ){
+			List<NoteRow> rows = md.beatRows.get(b);
+			if(rows.isEmpty()){
+				continue;
+			}
+			TGBeat beat = factory.newBeat();
+			measure.addBeat(beat);
+			for(NoteRow row : rows){
+				int voiceIndex = Math.min(Math.max(row.voice, 0), TGBeat.MAX_VOICES - 1);
+				app.tuxguitar.song.models.TGVoice voice = beat.getVoice(voiceIndex);
+				if(voice == null){
+					continue;
+				}
+				parseDuration(row.durationText, voice.getDuration());
+				TGNote note = factory.newNote();
+				note.setValue(row.value);
+				if(row.string > 0){
+					note.setString(row.string);
+				}
+				parseEffects(row.effects, note.getEffect());
+				voice.addNote(note);
+			}
+		}
+	}
+
+	private void parseDuration(String text, TGDuration duration){
+		String body = text;
+		int tuplet = body.indexOf(" t:");
+		if(tuplet >= 0){
+			System.err.println("tgs: tuplet marker '" + body.substring(tuplet) + "' recorded but TGDuration exposes no division setter; preserved textually only");
+			body = body.substring(0, tuplet);
+		}
+		int dots = 0;
+		while(body.endsWith(".")){
+			body = body.substring(0, body.length() - 1);
+			dots ++;
+		}
+		if(body.startsWith("1/")){
+			duration.setValue(TgsGrammar.parseInt(body.substring(2), TGDuration.QUARTER));
+		}else{
+			duration.setValue(TgsGrammar.parseInt(body, TGDuration.QUARTER));
+		}
+		duration.setDotted(dots >= 1);
+		duration.setDoubleDotted(dots >= 2);
+	}
+
+	private void parseEffects(String text, TGNoteEffect effect){
+		if(text == null || text.equals("-") || text.length() == 0){
+			return;
+		}
+		for(String code : text.split(";")){
+			if(code.length() == 0){
+				continue;
+			}
+			String head = code;
+			String arg = "";
+			int bracket = code.indexOf('[');
+			if(bracket >= 0 && code.endsWith("]")){
+				head = code.substring(0, bracket);
+				arg = code.substring(bracket + 1, code.length() - 1);
+			}else if(code.indexOf(':') > 0){
+				int colon = code.indexOf(':');
+				head = code.substring(0, colon);
+				arg = code.substring(colon + 1);
+			}
+			if(head.equals("tv")){
+				effect.setVibrato(true);
+			}else if(head.equals("sl")){
+				effect.setSlide(true);
+			}else if(head.equals("hm")){
+				effect.setHammer(true);
+			}else if(head.equals("dh")){
+				effect.setDeadNote(true);
+			}else if(head.equals("gh")){
+				effect.setGhostNote(true);
+			}else if(head.equals("ac")){
+				effect.setAccentuatedNote(true);
+			}else if(head.equals("aA")){
+				effect.setHeavyAccentuatedNote(true);
+			}else if(head.equals("pm")){
+				effect.setPalmMute(true);
+			}else if(head.equals("st")){
+				effect.setStaccato(true);
+			}else if(head.equals("tt")){
+				effect.setTapping(true);
+			}else if(head.equals("sp")){
+				effect.setSlapping(true);
+			}else if(head.equals("pp")){
+				effect.setPopping(true);
+			}else if(head.equals("fi")){
+				effect.setFadeIn(true);
+			}else if(head.equals("lr")){
+				effect.setLetRing(true);
+			}else if(head.equals("hb")){
+				System.err.println("tgs: harmonic args '" + arg + "' need factory-backed effect instance; skipped in v1 reader");
+			}else if(head.equals("bn") || head.equals("tb") || head.equals("gr") || head.equals("tr") || head.equals("tp")){
+				System.err.println("tgs: parameterized effect '" + head + "' needs effect-object wiring; skipped in v1 reader (code " + code + ")");
+			}
+			// unknown codes ignored (forward compatible)
+		}
+	}
+}
