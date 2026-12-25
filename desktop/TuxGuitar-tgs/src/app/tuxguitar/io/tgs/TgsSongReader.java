@@ -404,7 +404,7 @@ public class TgsSongReader implements TGSongReader {
 				if(row.string > 0){
 					note.setString(row.string);
 				}
-				parseEffects(row.effects, note.getEffect());
+				parseEffects(row.effects, note.getEffect(), factory);
 				voice.addNote(note);
 			}
 		}
@@ -435,7 +435,7 @@ public class TgsSongReader implements TGSongReader {
 		duration.setDoubleDotted(dots >= 2);
 	}
 
-	private void parseEffects(String text, TGNoteEffect effect){
+	private void parseEffects(String text, TGNoteEffect effect, TGFactory factory){
 		if(text == null || text.equals("-") || text.length() == 0){
 			return;
 		}
@@ -443,49 +443,106 @@ public class TgsSongReader implements TGSongReader {
 			if(code.length() == 0){
 				continue;
 			}
-			String head = code;
-			String arg = "";
-			int bracket = code.indexOf('[');
-			if(bracket >= 0 && code.endsWith("]")){
-				head = code.substring(0, bracket);
-				arg = code.substring(bracket + 1, code.length() - 1);
-			}else if(code.indexOf(':') > 0){
-				int colon = code.indexOf(':');
-				head = code.substring(0, colon);
-				arg = code.substring(colon + 1);
-			}
-			if(head.equals("tv")){
+			if(code.startsWith("tv") && code.length() == 2){
 				effect.setVibrato(true);
-			}else if(head.equals("sl")){
+			}else if(code.equals("sl")){
 				effect.setSlide(true);
-			}else if(head.equals("hm")){
+			}else if(code.equals("hm")){
 				effect.setHammer(true);
-			}else if(head.equals("dh")){
+			}else if(code.equals("dh")){
 				effect.setDeadNote(true);
-			}else if(head.equals("gh")){
+			}else if(code.equals("gh")){
 				effect.setGhostNote(true);
-			}else if(head.equals("ac")){
+			}else if(code.equals("ac")){
 				effect.setAccentuatedNote(true);
-			}else if(head.equals("aA")){
+			}else if(code.equals("aA")){
 				effect.setHeavyAccentuatedNote(true);
-			}else if(head.equals("pm")){
+			}else if(code.equals("pm")){
 				effect.setPalmMute(true);
-			}else if(head.equals("st")){
+			}else if(code.equals("st")){
 				effect.setStaccato(true);
-			}else if(head.equals("tt")){
+			}else if(code.equals("tt")){
 				effect.setTapping(true);
-			}else if(head.equals("sp")){
+			}else if(code.equals("sp")){
 				effect.setSlapping(true);
-			}else if(head.equals("pp")){
+			}else if(code.equals("pp")){
 				effect.setPopping(true);
-			}else if(head.equals("fi")){
+			}else if(code.equals("fi")){
 				effect.setFadeIn(true);
-			}else if(head.equals("lr")){
+			}else if(code.equals("lr")){
 				effect.setLetRing(true);
-			}else if(head.equals("hb")){
-				System.err.println("tgs: harmonic args '" + arg + "' need factory-backed effect instance; skipped in v1 reader");
-			}else if(head.equals("bn") || head.equals("tb") || head.equals("gr") || head.equals("tr") || head.equals("tp")){
-				System.err.println("tgs: parameterized effect '" + head + "' needs effect-object wiring; skipped in v1 reader (code " + code + ")");
+			}else if(code.startsWith("bn[")){
+				TGEffectBend bend = factory.newEffectBend();
+				String[] pts = code.substring(3, code.length() - 1).split("\\|");
+				for(String pt : pts){
+					int sep = pt.indexOf(':');
+					if(sep <= 0){
+						continue;
+					}
+					bend.addPoint(TgsGrammar.parseInt(pt.substring(0, sep), 0), TgsGrammar.parseInt(pt.substring(sep + 1), 0));
+				}
+				effect.setBend(bend);
+			}else if(code.startsWith("tb[")){
+				TGEffectTremoloBar bar = factory.newEffectTremoloBar();
+				String[] pts = code.substring(3, code.length() - 1).split("\\|");
+				for(String pt : pts){
+					int sep = pt.indexOf(':');
+					if(sep <= 0){
+						continue;
+					}
+					bar.addPoint(TgsGrammar.parseInt(pt.substring(0, sep), 0), TgsGrammar.parseInt(pt.substring(sep + 1), 0) - TGEffectTremoloBar.MAX_VALUE_LENGTH);
+				}
+				effect.setTremoloBar(bar);
+			}else if(code.startsWith("hb:")){
+				String[] hp = code.substring(3).split(":");
+				TGEffectHarmonic harmonic = factory.newEffectHarmonic();
+				harmonic.setType(TgsGrammar.parseInt(hp[0], TGEffectHarmonic.TYPE_NATURAL));
+				if(hp.length > 1){
+					harmonic.setData(TgsGrammar.parseInt(hp[1], 0));
+				}
+				effect.setHarmonic(harmonic);
+			}else if(code.startsWith("gr")){
+				TGEffectGrace grace = factory.newEffectGrace();
+				String rest = code.substring(2);
+				while(rest.startsWith("[")){
+					int close = rest.indexOf(']');
+					if(close < 0){
+						break;
+					}
+					String flags = rest.substring(1, close);
+					for(int f = 0 ; f < flags.length() ; f ++ ){
+						if(flags.charAt(f) == 'd'){
+							grace.setDead(true);
+						}else if(flags.charAt(f) == 'b'){
+							grace.setOnBeat(true);
+						}
+					}
+					rest = rest.substring(close + 1);
+				}
+				String[] nums = rest.split(":");
+				if(nums.length >= 4){
+					grace.setFret(TgsGrammar.parseInt(nums[0], 0));
+					grace.setDuration(TgsGrammar.parseInt(nums[1], 0));
+					grace.setDynamic(TgsGrammar.parseInt(nums[2], 0));
+					grace.setTransition(TgsGrammar.parseInt(nums[3], 0));
+				}
+				effect.setGrace(grace);
+			}else if(code.startsWith("tr[")){
+				TGEffectTrill trill = factory.newEffectTrill();
+				String[] tp = code.substring(3, code.length() - 1).split(":");
+				trill.setFret(TgsGrammar.parseInt(tp.length > 0 ? tp[0] : "0", 0));
+				if(tp.length > 1){
+					TGDuration td = factory.newDuration();
+					td.setValue(TgsGrammar.parseInt(tp[1], TGDuration.QUARTER));
+					trill.setDuration(td);
+				}
+				effect.setTrill(trill);
+			}else if(code.startsWith("tp:")){
+				TGEffectTremoloPicking picking = factory.newEffectTremoloPicking();
+				TGDuration td = factory.newDuration();
+				td.setValue(TgsGrammar.parseInt(code.substring(3), TGDuration.QUARTER));
+				picking.setDuration(td);
+				effect.setTremoloPicking(picking);
 			}
 			// unknown codes ignored (forward compatible)
 		}
