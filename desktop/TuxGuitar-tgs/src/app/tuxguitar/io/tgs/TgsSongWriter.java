@@ -12,6 +12,7 @@ import app.tuxguitar.io.base.TGFileFormatException;
 import app.tuxguitar.io.base.TGSongWriter;
 import app.tuxguitar.io.base.TGSongWriterHandle;
 import app.tuxguitar.song.models.TGBeat;
+import app.tuxguitar.song.models.TGChannel;
 import app.tuxguitar.song.models.TGColor;
 import app.tuxguitar.song.models.TGDivisionType;
 import app.tuxguitar.song.models.TGDuration;
@@ -94,11 +95,11 @@ public class TgsSongWriter implements TGSongWriter {
 
 		int tracks = song.countTracks();
 		for(int i = 0 ; i < tracks ; i ++ ){
-			writeTrack(song.getTrack(i), i);
+			writeTrack(song, song.getTrack(i), i);
 		}
 	}
 
-	private void writeTrack(TGTrack track, int index) throws IOException {
+	private void writeTrack(TGSong song, TGTrack track, int index) throws IOException {
 		line("track" + index + ":");
 
 		StringBuilder props = new StringBuilder();
@@ -119,6 +120,21 @@ public class TgsSongWriter implements TGSongWriter {
 		int channelId = track.getChannelId();
 		if(channelId >= 0){
 			appendPropRaw(props, "chan", String.valueOf(channelId));
+			TGChannel channel = channelId < song.countChannels() ? song.getChannel(channelId) : null;
+			if(channel != null){
+				if(channel.getBank() != TGChannel.DEFAULT_BANK && channel.getBank() != TGChannel.DEFAULT_PERCUSSION_BANK){
+					appendPropRaw(props, "bank", String.valueOf(channel.getBank()));
+				}
+				if(channel.getProgram() != TGChannel.DEFAULT_PROGRAM){
+					appendPropRaw(props, "prog", String.valueOf(channel.getProgram()));
+				}
+				if(channel.getVolume() != TGChannel.DEFAULT_VOLUME){
+					appendPropRaw(props, "vol", String.valueOf(channel.getVolume()));
+				}
+				if(channel.getBalance() != TGChannel.DEFAULT_BALANCE){
+					appendPropRaw(props, "pan", String.valueOf(channel.getBalance()));
+				}
+			}
 		}
 		if(track.getMaxFret() != TGTrack.DEFAULT_MAX_FRET){
 			appendPropRaw(props, "frets", String.valueOf(track.getMaxFret()));

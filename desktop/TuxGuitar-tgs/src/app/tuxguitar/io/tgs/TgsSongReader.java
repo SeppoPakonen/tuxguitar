@@ -12,7 +12,9 @@ import app.tuxguitar.io.base.TGFileFormatException;
 import app.tuxguitar.io.base.TGSongReader;
 import app.tuxguitar.io.base.TGSongReaderHandle;
 import app.tuxguitar.song.factory.TGFactory;
+import app.tuxguitar.song.managers.TGSongManager;
 import app.tuxguitar.song.models.TGBeat;
+import app.tuxguitar.song.models.TGChannel;
 import app.tuxguitar.song.models.TGDuration;
 import app.tuxguitar.song.models.TGMeasure;
 import app.tuxguitar.song.models.TGMeasureHeader;
@@ -233,7 +235,7 @@ public class TgsSongReader implements TGSongReader {
 			TGTrack track = factory.newTrack();
 			track.setNumber(t + 1);
 			song.addTrack(track);
-			applyTrackProps(factory, track, td.propParts);
+			applyTrackProps(factory, song, track, td.propParts);
 
 			for(int m = 0 ; m < headers.size() ; m ++ ){
 				TGMeasure measure = factory.newMeasure(headers.get(m));
@@ -284,7 +286,8 @@ public class TgsSongReader implements TGSongReader {
 		}
 	}
 
-	private void applyTrackProps(TGFactory factory, TGTrack track, List<String> parts){
+	private void applyTrackProps(TGFactory factory, TGSong song, TGTrack track, List<String> parts){
+		boolean hasChannelValues = false;
 		for(String part : parts){
 			int colon = part.indexOf(':');
 			if(colon < 0){
@@ -298,16 +301,47 @@ public class TgsSongReader implements TGSongReader {
 				track.setSolo(!"0".equals(val));
 			}else if(key.equals("mute")){
 				track.setMute(!"0".equals(val));
-			}else if(key.equals("drums")){
-				// percussion flag lives on channel configuration in this model version; noted, skipped
 			}else if(key.equals("chan")){
 				track.setChannelId(TgsGrammar.parseInt(val, track.getChannelId()));
 			}else if(key.equals("color")){
 				if(val.length() == 6){
 					TGColorHolder.apply(track, val);
 				}
+			}else if(key.equals("drums") || key.equals("bank") || key.equals("prog") || key.equals("vol") || key.equals("pan")){
+				hasChannelValues = true;
 			}
 			// frets: informational (derived from content); ignored on load
+		}
+		if(hasChannelValues){
+			int channelId = track.getChannelId();
+			while(song.countChannels() <= channelId){
+				TGChannel channel = factory.newChannel();
+				channel.setChannelId(song.countChannels());
+				song.addChannel(channel);
+			}
+			if(channelId >= 0 && channelId < song.countChannels()){
+				TGChannel channel = song.getChannel(channelId);
+				for(String part : parts){
+					int colon = part.indexOf(':');
+					if(colon < 0){
+						continue;
+					}
+					String key = part.substring(0, colon);
+					String val = part.substring(colon + 1);
+					if(key.equals("drums")){
+						channel.setBank("0".equals(unquote(val)) ? TGChannel.DEFAULT_BANK : TGChannel.DEFAULT_PERCUSSION_BANK);
+					}else if(key.equals("bank")){
+						channel.setBank((short)TgsGrammar.parseInt(unquote(val), TGChannel.DEFAULT_BANK));
+					}else if(key.equals("prog")){
+						channel.setProgram((short)TgsGrammar.parseInt(unquote(val), TGChannel.DEFAULT_PROGRAM));
+					}else if(key.equals("vol")){
+						channel.setVolume((short)TgsGrammar.parseInt(unquote(val), TGChannel.DEFAULT_VOLUME));
+					}else if(key.equals("pan")){
+						channel.setBalance((short)TgsGrammar.parseInt(unquote(val), TGChannel.DEFAULT_BALANCE));
+					}
+				}
+				channel.setName(new TGSongManager(factory).createChannelNameFromProgram(song, channel));
+			}
 		}
 	}
 
