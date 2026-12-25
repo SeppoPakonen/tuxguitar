@@ -72,7 +72,7 @@ public class TgsSongWriter implements TGSongWriter {
 	private void value(String key, String val){
 		if(val != null && val.length() > 0){
 			try{
-				line(key + ":" + val);
+				line(key + ":" + TgsGrammar.row(val));
 			}catch(IOException e){
 				throw new RuntimeException(e);
 			}
@@ -229,6 +229,7 @@ public class TgsSongWriter implements TGSongWriter {
 
 	private void writeBeats(TGMeasure measure, List<TGBeat> beats) throws IOException {
 		int b = 1;
+		long ticks = 0; // cumulative beat start in tick space (QUARTER_TIME per quarter)
 		for(int bi = 0 ; bi < beats.size() ; bi ++ ){
 			TGBeat beat = beats.get(bi);
 			StringBuilder rows = new StringBuilder();
@@ -244,7 +245,7 @@ public class TgsSongWriter implements TGSongWriter {
 					}
 					rows.append("    ")
 						.append(TgsGrammar.row(
-							positionOf(measure, beat, b),
+							formatPosition(ticks),
 							v,
 							note.getString() > 0 ? note.getString() : "-",
 							note.getValue(),
@@ -258,19 +259,41 @@ public class TgsSongWriter implements TGSongWriter {
 				this.writer.write(rows.toString());
 				this.writer.newLine();
 			}
+			ticks += beatTicks(beat);
 			b ++;
 		}
 	}
 
-	/** Beat position in quarter-note units from the measure start, max 3 decimals. */
-	private String positionOf(TGMeasure measure, TGBeat beat, int fallbackIndex){
-		long delta = beat.getPreciseStart() - measure.getPreciseStart();
-		if(delta < 0){
-			return String.valueOf(fallbackIndex); // uninitialized synthetic model guard
+	/** Duration of a beat in tick space, derived from its first non-empty voice. */
+	private long beatTicks(TGBeat beat){
+		TGDuration duration = null;
+		for(int v = 0 ; v < TGBeat.MAX_VOICES && duration == null ; v ++ ){
+			TGVoice voice = beat.getVoice(v);
+			if(voice != null && voice.countNotes() > 0){
+				duration = voice.getDuration();
+			}
 		}
+		if(duration == null || duration.getValue() <= 0){
+			return 0;
+		}
+		long base = TGDuration.QUARTER_TIME * 4 / duration.getValue();
+		if(duration.isDotted()){
+			base = base * 3 / 2;
+		} else if(duration.isDoubleDotted()){
+			base = base * 7 / 4;
+		}
+		TGDivisionType division = duration.getDivision();
+		if(division != null && !division.isEqual(TGDivisionType.NORMAL)){
+			base = base * division.getTimes() / division.getEnters();
+		}
+		return base;
+	}
+
+	/** Beat position in quarter-note units from the measure start, max 3 decimals. */
+	private String formatPosition(long ticks){
 		long unit = TGDuration.QUARTER_TIME;
-		long whole = delta / unit;
-		long frac = (delta % unit) * 1000 / unit;
+		long whole = ticks / unit;
+		long frac = (ticks % unit) * 1000 / unit;
 		if(frac == 0){
 			return String.valueOf(whole);
 		}

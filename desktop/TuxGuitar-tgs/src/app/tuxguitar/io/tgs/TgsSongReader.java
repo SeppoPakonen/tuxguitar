@@ -200,7 +200,7 @@ public class TgsSongReader implements TGSongReader {
 	private String unquote(String value){
 		String trimmed = value.trim();
 		if(trimmed.length() >= 2 && trimmed.startsWith("\"") && trimmed.endsWith("\"")){
-			return trimmed.substring(1, trimmed.length() - 1).replace("\"\"", "\"");
+			return trimmed.substring(1, trimmed.length() - 1).replace("\"\"", "\"").replace("\\n", "\n");
 		}
 		return trimmed;
 	}
@@ -380,7 +380,11 @@ public class TgsSongReader implements TGSongReader {
 		String body = text;
 		int tuplet = body.indexOf(" t:");
 		if(tuplet >= 0){
-			System.err.println("tgs: tuplet marker '" + body.substring(tuplet) + "' recorded but TGDuration exposes no division setter; preserved textually only");
+			String[] parts = body.substring(tuplet + 3).trim().split(":");
+			if(parts.length == 2){
+				duration.getDivision().setEnters(TgsGrammar.parseInt(parts[0], 1));
+				duration.getDivision().setTimes(TgsGrammar.parseInt(parts[1], 1));
+			}
 			body = body.substring(0, tuplet);
 		}
 		int dots = 0;

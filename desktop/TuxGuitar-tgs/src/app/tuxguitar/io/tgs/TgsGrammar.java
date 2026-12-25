@@ -26,7 +26,7 @@ public class TgsGrammar {
 		boolean needed = false;
 		for(int i = 0 ; i < value.length() && !needed ; i ++ ){
 			char c = value.charAt(i);
-			if(c == ',' || c == '"' || c == ' ' && (i == 0 || i == value.length() - 1)){
+			if(c == ',' || c == '"' || c == '\n' || c == ' ' && (i == 0 || i == value.length() - 1)){
 				needed = true;
 			}
 		}
@@ -36,7 +36,7 @@ public class TgsGrammar {
 		if(!needed){
 			return value;
 		}
-		return "\"" + value.replace("\"", "\"\"") + "\"";
+		return "\"" + value.replace("\"", "\"\"").replace("\n", "\\n") + "\"";
 	}
 
 	/** Splits one logical line into its cells, honoring doubled-quote escaping. */
