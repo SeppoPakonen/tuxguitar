@@ -144,12 +144,19 @@ public class TgsSongWriter implements TGSongWriter {
 		writeStrings(track);
 
 		Iterator<TGMeasure> measures = track.getMeasures();
-		int m = 0;
 		while(measures.hasNext()){
-			writeMeasure(measures.next(), m);
-			m ++;
+			TGMeasure measure = measures.next();
+			TGMeasureHeader header = measure.getHeader();
+			int number = header != null ? header.getNumber() : 0;
+			if(number <= 0){
+				number = fallbackNumber++; // degenerate model guard: keep order monotonic
+			}
+			writeMeasure(measure, number);
 		}
+		fallbackNumber = 1;
 	}
+
+	private int fallbackNumber = 1;
 
 	private void appendProp(StringBuilder sb, String key, String val){
 		if(val != null && val.length() > 0){
@@ -231,7 +238,7 @@ public class TgsSongWriter implements TGSongWriter {
 			return; // empty measure at inherited state: nothing to say
 		}
 		String suffix = header.length() > 0 ? " " + header : "";
-		line("  meas" + (index + 1) + ":" + suffix);
+		line("  meas" + index + ":" + suffix);
 
 		writeBeats(measure, beats);
 	}
@@ -270,6 +277,29 @@ public class TgsSongWriter implements TGSongWriter {
 						));
 				}
 			}
+			if(rows.length() == 0){
+				// pure rest beat: one row carrying the duration, no string/value
+				TGDuration duration = null;
+				int restVoice = -1;
+				for(int v = 0 ; v < TGBeat.MAX_VOICES && duration == null ; v ++ ){
+					TGVoice voice = beat.getVoice(v);
+					if(voice != null && voice.getDuration() != null){
+						duration = voice.getDuration();
+						restVoice = v;
+					}
+				}
+				if(duration != null){
+					rows.append("    ")
+						.append(TgsGrammar.row(
+							formatPosition(ticks),
+							restVoice,
+							"-",
+							"-",
+							formatDuration(duration),
+							"-"
+						));
+				}
+			}
 			if(rows.length() > 0){
 				line("  notes" + b + "{beat,voice,string,value,dur,eff}:");
 				this.writer.write(rows.toString());
@@ -280,13 +310,21 @@ public class TgsSongWriter implements TGSongWriter {
 		}
 	}
 
-	/** Duration of a beat in tick space, derived from its first non-empty voice. */
+	/** Duration of a beat in tick space, derived from its first note-bearing voice, rest beats included. */
 	private long beatTicks(TGBeat beat){
 		TGDuration duration = null;
 		for(int v = 0 ; v < TGBeat.MAX_VOICES && duration == null ; v ++ ){
 			TGVoice voice = beat.getVoice(v);
 			if(voice != null && voice.countNotes() > 0){
 				duration = voice.getDuration();
+			}
+		}
+		if(duration == null){
+			for(int v = 0 ; v < TGBeat.MAX_VOICES && duration == null ; v ++ ){
+				TGVoice voice = beat.getVoice(v);
+				if(voice != null){
+					duration = voice.getDuration();
+				}
 			}
 		}
 		if(duration == null || duration.getValue() <= 0){

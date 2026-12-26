@@ -46,11 +46,13 @@ public class TgsSongReader implements TGSongReader {
 		int voice;
 		int string; // 0 = none
 		int value;
+		boolean rest; // true when both string and value cells are "-", a pure rest beat row
 		String durationText;
 		String effects;
 	}
 
 	private static class MeasureData {
+		int number; // global (song-wide) measure number from the "meas<N>:" statement
 		List<String> headerParts = new ArrayList<String>();
 		List<List<NoteRow>> beatRows = new ArrayList<List<NoteRow>>();
 	}
@@ -120,6 +122,7 @@ public class TgsSongReader implements TGSongReader {
 				if(trimmed.startsWith("meas") && trimmed.contains(":")){
 					int colon = trimmed.indexOf(':');
 					MeasureData md = new MeasureData();
+					md.number = TgsGrammar.parseInt(trimmed.substring(4, colon), currentTrack.measures.size() + 1);
 					String headerPart = trimmed.substring(colon + 1).trim();
 					if(headerPart.length() > 0){
 						splitProps(md.headerParts, headerPart);
@@ -147,6 +150,7 @@ public class TgsSongReader implements TGSongReader {
 						row.beatPosition = cells.get(0);
 						row.voice = TgsGrammar.parseInt(cells.get(1), 0);
 						row.string = "-".equals(cells.get(2)) ? 0 : TgsGrammar.parseInt(cells.get(2), 0);
+						row.rest = "-".equals(cells.get(2)) && "-".equals(cells.get(3));
 						row.value = "-".equals(cells.get(3)) ? 0 : TgsGrammar.parseInt(cells.get(3), 0);
 						row.durationText = cells.get(4);
 						row.effects = cells.size() > 5 ? cells.get(5) : "-";
@@ -208,28 +212,30 @@ public class TgsSongReader implements TGSongReader {
 	}
 
 	private void buildSong(TGFactory factory, TGSong song, List<TrackData> tracks) throws TGFileFormatException {
-		// Phase A: song-global measure headers from every meas block's declared parts.
+		// Phase A: song-global measure headers keyed by the declared global measure number.
 		int headerCount = 0;
 		for(TrackData trackData : tracks){
-			headerCount = Math.max(headerCount, trackData.measures.size());
+			for(MeasureData md : trackData.measures){
+				headerCount = Math.max(headerCount, md.number);
+			}
 		}
 		List<TGMeasureHeader> headers = new ArrayList<TGMeasureHeader>();
 		long start = TGDuration.QUARTER_TIME;
-		for(int m = 0 ; m < headerCount ; m ++ ){
+		for(int m = 1 ; m <= headerCount ; m ++ ){
 			TGMeasureHeader header = factory.newHeader();
-			header.setNumber(m + 1);
+			header.setNumber(m);
 			header.setStart(start);
 			song.addMeasureHeader(header);
 			headers.add(header);
 
-			MeasureData md = findMeasureData(tracks, m);
+			MeasureData md = findFirstByNumber(tracks, m);
 			if(md != null){
 				applyHeaderParts(factory, header, md.headerParts);
 			}
 			start += header.getLength();
 		}
 
-		// Phase B: tracks.
+		// Phase B: tracks. Each track consumes its own measure blocks, matched by number.
 		for(int t = 0 ; t < tracks.size() ; t ++ ){
 			TrackData td = tracks.get(t);
 			TGTrack track = factory.newTrack();
@@ -237,9 +243,9 @@ public class TgsSongReader implements TGSongReader {
 			song.addTrack(track);
 			applyTrackProps(factory, song, track, td.propParts);
 
-			for(int m = 0 ; m < headers.size() ; m ++ ){
-				TGMeasure measure = factory.newMeasure(headers.get(m));
-				MeasureData md = findMeasureData(tracks, m);
+			for(int m = 1 ; m <= headers.size() ; m ++ ){
+				TGMeasure measure = factory.newMeasure(headers.get(m - 1));
+				MeasureData md = findByNumber(td, m);
 				if(md != null){
 					fillBeats(factory, measure, md);
 				}
@@ -249,10 +255,20 @@ public class TgsSongReader implements TGSongReader {
 		}
 	}
 
-	private MeasureData findMeasureData(List<TrackData> tracks, int measureIndex){
+	private MeasureData findFirstByNumber(List<TrackData> tracks, int number){
 		for(TrackData td : tracks){
-			if(measureIndex < td.measures.size()){
-				return td.measures.get(measureIndex);
+			MeasureData md = findByNumber(td, number);
+			if(md != null){
+				return md;
+			}
+		}
+		return null;
+	}
+
+	private MeasureData findByNumber(TrackData td, int number){
+		for(MeasureData md : td.measures){
+			if(md.number == number){
+				return md;
 			}
 		}
 		return null;
@@ -399,6 +415,9 @@ public class TgsSongReader implements TGSongReader {
 					continue;
 				}
 				parseDuration(row.durationText, voice.getDuration());
+				if(row.rest){
+					continue; // rest beat: duration set, no note added
+				}
 				TGNote note = factory.newNote();
 				note.setValue(row.value);
 				if(row.string > 0){

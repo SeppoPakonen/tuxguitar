@@ -33,15 +33,19 @@ track0:
   props: name:Clean Electric,color:ff0000,solo:0,mute:0,channel:1,port:tuxguitar-synth.port,fretcount:24,capo:0
   str{n}: string{num,tuning,pitch}       ; one row per string; omitted => standard tuning implicit
   hdr{n}{pos,type}: ...                  ; measure headers (time/tempo/repeat/marker/clef/key) as typed rows
-  meas{n}:                               ; one block per measure with content, ascending
+  meas{n}:                               ; one block per measure, n = GLOBAL song-wide
+                                         ; measure number (from the header chain), so tracks
+                                         ; that start late or skip empty measures stay aligned
     notes{n}{beat,voice,string,fret,dur,eff}: rows...
     lyrics{n}: l: beat.offset,text,...   ; see 5.3
     bins{n}: ref:name->file | b64:<base64 <=100B>
 ```
 
 Omission semantics inside measures: a measure block absent = empty measure at default
-header state carried from previous measure (headers persist like TEF). Rests implied by
-gaps; explicit `r:` rows allowed for voice alignment clarity.
+header state carried from previous measure (headers persist like TEF). Pure rest beats
+(a beat slot carrying no notes) are written explicitly as a single row whose `string`
+and fret/value cells are both `-`, keeping the beat's duration; this preserves mid-measure
+rests exactly instead of letting them collapse on reload.
 
 ## 3. Note rows
 
