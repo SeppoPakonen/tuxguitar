@@ -305,6 +305,11 @@ public class TGAutoQCWindow implements TGEventListener {
 		this.confidenceLabel.setText(TuxGuitar.getProperty("autoqc.confidence") + ": "
 			+ Math.round(classify.confidence * 100) / 100.0
 			+ "  [" + join(report.getPacks(), ", ") + "]  " + report.getDurationMs() + " ms");
+		if(classify.winnerTextOnly){
+			// name/path keywords alone never prove the tab's genre - keep it, mark degraded
+			this.confidenceLabel.setText(this.confidenceLabel.getText()
+				+ "  " + TuxGuitar.getProperty("autoqc.genre.degraded"));
+		}
 
 		Map<String, Double> richness = TGRichnessMetrics.dimensions(report.getView());
 		this.richnessLabel.setText(TuxGuitar.getProperty("autoqc.richness") + ": "

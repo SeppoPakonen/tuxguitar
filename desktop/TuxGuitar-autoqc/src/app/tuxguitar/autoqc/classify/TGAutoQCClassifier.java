@@ -36,6 +36,14 @@ public final class TGAutoQCClassifier {
 		public double confidence;   // 0..1
 		public List<String> rationale = new ArrayList<String>();
 		public Map<TGCategory, Double> scores = new LinkedHashMap<TGCategory, Double>();
+		/** Points per category backed by title/path text signals (never proves content genre). */
+		public Map<TGCategory, Double> textPoints = new LinkedHashMap<TGCategory, Double>();
+		/** Points per category backed by measured structure (programs, effects, roles, tempo). */
+		public Map<TGCategory, Double> structuralPoints = new LinkedHashMap<TGCategory, Double>();
+		/** True when the winning category rests on text signals alone -> degraded quality. */
+		public boolean winnerTextOnly;
+		/** Raw measurements behind the decision, for diagnostics and genre-linked richness baselines. */
+		public Map<String, Double> signals = new LinkedHashMap<String, Double>();
 		public boolean drumsOnly;
 		public boolean singleInstrument;
 	}
@@ -105,17 +113,17 @@ public final class TGAutoQCClassifier {
 
 		// ---- choir / acapella: vocals dominate and nothing instrumental carries the song
 		if (!vocals.isEmpty() && pitched.isEmpty() && (choirKeywords || vocalWithLyrics)) {
-			add(scores, TGCategory.CHOIR_ACAPPELLA, 4);
+			add(result, scores, TGCategory.CHOIR_ACAPPELLA, 4, choirKeywords, true);
 			result.rationale.add("vocal-only arrangement" + (vocalWithLyrics ? " with lyrics" : ""));
 		}
 
 		// ---- classical: orchestral families or classical-form title words
 		if (orchestraFamilies >= 2) {
-			add(scores, TGCategory.CLASSICAL, 4);
+			add(result, scores, TGCategory.CLASSICAL, 4, false, true);
 			result.rationale.add(orchestraFamilies + " orchestral instrument families detected");
 		}
 		if (classicalKeywords) {
-			add(scores, TGCategory.CLASSICAL, 2);
+			add(result, scores, TGCategory.CLASSICAL, 2, true, false);
 			result.rationale.add("classical form words in title");
 		}
 
@@ -137,14 +145,14 @@ public final class TGAutoQCClassifier {
 				lessonTarget = TGCategory.DRUMS_LESSON;
 			}
 			if (lessonTarget != null) {
-				add(scores, lessonTarget, 4);
+				add(result, scores, lessonTarget, 4, true, true);
 				result.rationale.add("lesson keywords in title/source"
 					+ (pitched.size() > 1 ? " + " + (pitched.size() - 1) + " support instrument(s) (bonus)" : ""));
 			}
 		} else if (pitched.size() == 1) {
 			lessonTarget = lessonCategoryFor(pitched.get(0));
 			if (lessonTarget != null) {
-				add(scores, lessonTarget, 1.5);
+				add(result, scores, lessonTarget, 1.5, false, true);
 				result.rationale.add("single-instrument piece (no lesson keywords - low confidence)");
 			}
 		}
@@ -156,7 +164,8 @@ public final class TGAutoQCClassifier {
 		boolean heavySignal = metalKeywords
 			|| distortedGuitars && (palmMutePeak >= PALM_MUTE_HEAVY || tremoloTotal >= TREMOLO_STRONG || bpm >= METAL_BPM_MIN);
 		if (heavySignal) {
-			add(scores, TGCategory.METAL, 3);
+			add(result, scores, TGCategory.METAL, 3, metalKeywords,
+				distortedGuitars && (palmMutePeak >= PALM_MUTE_HEAVY || tremoloTotal >= TREMOLO_STRONG || bpm >= METAL_BPM_MIN));
 			if (metalKeywords) {
 				result.rationale.add("metal keywords in title");
 			}
@@ -176,7 +185,7 @@ public final class TGAutoQCClassifier {
 
 		boolean fullBandish = hasDrums && hasBass && guitars.size() >= 1;
 		if (fullBandish || rockKeywords) {
-			add(scores, TGCategory.ROCK, 2);
+			add(result, scores, TGCategory.ROCK, 2, rockKeywords, fullBandish);
 			if (fullBandish) {
 				result.rationale.add("drums+bass+guitar band layout");
 			}
@@ -187,7 +196,7 @@ public final class TGAutoQCClassifier {
 
 		boolean popSignal = vocalWithLyrics && hasDrums && bpm >= POP_BPM_LO && bpm <= POP_BPM_HI && !heavySignal;
 		if (popSignal || popKeywords) {
-			add(scores, TGCategory.POP, popSignal ? 2.5 : 2);
+			add(result, scores, TGCategory.POP, popSignal ? 2.5 : 2, popKeywords, popSignal);
 			if (popSignal) {
 				result.rationale.add("sung vocals + moderate tempo band layout");
 			}
@@ -197,26 +206,27 @@ public final class TGAutoQCClassifier {
 		}
 
 		if (jazzKeywords) {
-			add(scores, TGCategory.JAZZ, 3);
+			add(result, scores, TGCategory.JAZZ, 3, true, false);
 			result.rationale.add("jazz/blues keywords in title");
 		} else if (polyphonicDensity(view) >= 3.0 && chromaticVariety(view) >= 0.55) {
-			add(scores, TGCategory.JAZZ, 1);
+			add(result, scores, TGCategory.JAZZ, 1, false, true);
 			result.rationale.add("high simultaneous-note density + wide pitch-class variety (weak jazz signal)");
 		}
 
 		boolean rapSignal = vocalWithLyrics && hasDrums && bpm > 0 && bpm <= HIPHOP_BPM_HI && !heavySignal && guitars.isEmpty();
 		if (hiphopKeywords) {
-			add(scores, TGCategory.HIPHOP_RAP, 3);
+			add(result, scores, TGCategory.HIPHOP_RAP, 3, true, false);
 			result.rationale.add("hiphop/rap keywords in title");
 		} else if (rapSignal) {
-			add(scores, TGCategory.HIPHOP_RAP, 1);
+			add(result, scores, TGCategory.HIPHOP_RAP, 1, false, true);
 			result.rationale.add("slow tempo vocal-over-beats layout (weak rap signal)");
 		}
 
 		boolean allAcousticish = !guitars.isEmpty() && acousticGuitars && !distortedGuitars
 			&& view.tracksWithRole(TGQCSongView.ROLE_KEYS).isEmpty();
 		if (acousticKeywords || (allAcousticish && !heavySignal)) {
-			add(scores, TGCategory.ACOUSTIC_BAND, acousticKeywords ? 3 : 1.5);
+			add(result, scores, TGCategory.ACOUSTIC_BAND, acousticKeywords ? 3 : 1.5, acousticKeywords,
+				!acousticKeywords && allAcousticish && !heavySignal);
 			if (acousticKeywords) {
 				result.rationale.add("acoustic keywords in title");
 			}
@@ -258,7 +268,59 @@ public final class TGAutoQCClassifier {
 		// a lone signal should not read as certainty: scale by how many fired
 		double evidenceScale = Math.min(1.0, 0.35 + 0.22 * result.rationale.size());
 		result.confidence = blended * evidenceScale;
+
+		// Evidence quality of the winning genre: file names/paths never prove the tab
+		// content's genre, so a win backed by text signals alone is kept but flagged
+		// degraded (Seppo's ruling 2026-12-27). Structural points come from measured
+		// programs/effects/roles/tempo only.
+		double winnerText = pointsOf(result.textPoints, winner);
+		double winnerStructural = pointsOf(result.structuralPoints, winner);
+		result.winnerTextOnly = winnerStructural == 0 && winnerText > 0;
+		populateSignals(result, view, bpm, hasDrums, hasBass, guitars.size(), vocalWithLyrics,
+			orchestraFamilies, distortedGuitars, acousticGuitars, palmMutePeak, tremoloTotal,
+			metalKeywords, rockKeywords, popKeywords, jazzKeywords, hiphopKeywords, acousticKeywords,
+			classicalKeywords, choirKeywords, lessonKeywords, winnerText, winnerStructural);
 		return result;
+	}
+
+	private static double pointsOf(Map<TGCategory, Double> tracker, TGCategory category) {
+		Double value = tracker.get(category);
+		return value == null ? 0 : value.doubleValue();
+	}
+
+	private static void populateSignals(Result result, TGQCSongView view, int bpm, boolean hasDrums,
+			boolean hasBass, int guitarTracks, boolean vocalWithLyrics, int orchestraFamilies,
+			boolean distortedGuitars, boolean acousticGuitars, double palmMutePeak, int tremoloTotal,
+			boolean metalKeywords, boolean rockKeywords, boolean popKeywords, boolean jazzKeywords,
+			boolean hiphopKeywords, boolean acousticKeywords, boolean classicalKeywords,
+			boolean choirKeywords, boolean lessonKeywords, double winnerText, double winnerStructural) {
+		Map<String, Double> sig = result.signals;
+		sig.put("bpm", Double.valueOf(bpm));
+		sig.put("palm_mute_peak", Double.valueOf(palmMutePeak));
+		sig.put("tremolo_picks", Double.valueOf(tremoloTotal));
+		sig.put("orchestra_families", Double.valueOf(orchestraFamilies));
+		sig.put("guitar_tracks", Double.valueOf(guitarTracks));
+		sig.put("role_drums", Double.valueOf(hasDrums ? 1 : 0));
+		sig.put("role_bass", Double.valueOf(hasBass ? 1 : 0));
+		sig.put("vocals_with_lyrics", Double.valueOf(vocalWithLyrics ? 1 : 0));
+		sig.put("distorted_programs", Double.valueOf(distortedGuitars ? 1 : 0));
+		sig.put("acoustic_programs", Double.valueOf(acousticGuitars ? 1 : 0));
+		sig.put("single_instrument", Double.valueOf(result.singleInstrument ? 1 : 0));
+		sig.put("drums_only", Double.valueOf(result.drumsOnly ? 1 : 0));
+		sig.put("poly_density", Double.valueOf(polyphonicDensity(view)));
+		sig.put("chromatic_variety", Double.valueOf(chromaticVariety(view)));
+		sig.put("kw_metal", Double.valueOf(metalKeywords ? 1 : 0));
+		sig.put("kw_rock", Double.valueOf(rockKeywords ? 1 : 0));
+		sig.put("kw_pop", Double.valueOf(popKeywords ? 1 : 0));
+		sig.put("kw_jazz", Double.valueOf(jazzKeywords ? 1 : 0));
+		sig.put("kw_hiphop", Double.valueOf(hiphopKeywords ? 1 : 0));
+		sig.put("kw_acoustic", Double.valueOf(acousticKeywords ? 1 : 0));
+		sig.put("kw_classical", Double.valueOf(classicalKeywords ? 1 : 0));
+		sig.put("kw_choir", Double.valueOf(choirKeywords ? 1 : 0));
+		sig.put("kw_lesson", Double.valueOf(lessonKeywords ? 1 : 0));
+		sig.put("winner_text_points", Double.valueOf(winnerText));
+		sig.put("winner_structural_points", Double.valueOf(winnerStructural));
+		sig.put("text_only_genre", Double.valueOf(result.winnerTextOnly ? 1 : 0));
 	}
 
 	private static TGCategory lessonCategoryFor(TrackInfo track) {
@@ -274,9 +336,19 @@ public final class TGAutoQCClassifier {
 		return null; // lesson keywords but no recognisable teaching instrument
 	}
 
-	private static void add(Map<TGCategory, Double> scores, TGCategory category, double points) {
+	private static void add(Result result, Map<TGCategory, Double> scores, TGCategory category, double points, boolean textBased, boolean structural) {
 		Double current = scores.get(category);
 		scores.put(category, Double.valueOf((current == null ? 0 : current.doubleValue()) + points));
+		bumpTracker(result.textPoints, category, textBased ? points : 0);
+		bumpTracker(result.structuralPoints, category, structural ? points : 0);
+	}
+
+	private static void bumpTracker(Map<TGCategory, Double> tracker, TGCategory category, double points) {
+		if(points <= 0){
+			return;
+		}
+		Double current = tracker.get(category);
+		tracker.put(category, Double.valueOf((current == null ? 0 : current.doubleValue()) + points));
 	}
 
 	private static double polyphonicDensity(TGQCSongView view) {

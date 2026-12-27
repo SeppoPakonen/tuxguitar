@@ -86,6 +86,12 @@ public class AutoQCReport {
 		root.put("category", classify.category.getLabel());
 		root.put("confidence", Double.valueOf(classify.confidence));
 		root.put("rationale", classify.rationale);
+		// Genre evidence quality: a win backed by title/path text alone never proves the
+		// tab content's genre, so it is kept but flagged degraded (Seppo's ruling).
+		root.put("genreEvidence", classify.winnerTextOnly
+			? "title-only (degraded)"
+			: (classify.signals.get("winner_structural_points") != null
+				&& classify.signals.get("winner_structural_points").doubleValue() > 0 ? "structural" : "none"));
 		root.put("drumsOnly", Boolean.valueOf(classify.drumsOnly));
 		root.put("singleInstrument", Boolean.valueOf(classify.singleInstrument));
 
