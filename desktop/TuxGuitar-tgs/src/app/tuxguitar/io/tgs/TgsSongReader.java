@@ -63,6 +63,8 @@ public class TgsSongReader implements TGSongReader {
 		List<String> propParts = new ArrayList<String>();
 		List<String> strParts = new ArrayList<String>();
 		List<MeasureData> measures = new ArrayList<MeasureData>();
+		String lyrics; // raw syllable string exactly as stored on the track (null = absent)
+		int lyricFrom = 1;
 	}
 
 	public TGFileFormat getFileFormat(){
@@ -119,6 +121,14 @@ public class TgsSongReader implements TGSongReader {
 				}
 				if(trimmed.startsWith("str:")){
 					currentTrack.strParts.add(trimmed.substring(4));
+					continue;
+				}
+				if(trimmed.startsWith("lyr:")){
+					List<String> cells = TgsGrammar.split(trimmed.substring(4));
+					if(!cells.isEmpty()){
+						currentTrack.lyricFrom = TgsGrammar.parseInt(cells.get(0), 1);
+						currentTrack.lyrics = cells.size() > 1 ? cells.get(1) : "";
+					}
 					continue;
 				}
 				if(trimmed.startsWith("meas") && trimmed.contains(":")){
@@ -212,7 +222,7 @@ public class TgsSongReader implements TGSongReader {
 	private String unquote(String value){
 		String trimmed = value.trim();
 		if(trimmed.length() >= 2 && trimmed.startsWith("\"") && trimmed.endsWith("\"")){
-			return trimmed.substring(1, trimmed.length() - 1).replace("\"\"", "\"").replace("\\n", "\n");
+			return trimmed.substring(1, trimmed.length() - 1).replace("\"\"", "\"").replace("\\n", "\n").replace("\\r", "\r");
 		}
 		return trimmed;
 	}
@@ -267,6 +277,12 @@ public class TgsSongReader implements TGSongReader {
 				track.addMeasure(measure);
 			}
 			applyStrings(factory, track, td.strParts);
+			if(td.lyrics != null){
+				app.tuxguitar.song.models.TGLyric lyric = factory.newLyric();
+				lyric.setFrom(td.lyricFrom);
+				lyric.setLyrics(td.lyrics);
+				track.setLyrics(lyric);
+			}
 		}
 	}
 
@@ -325,7 +341,9 @@ public class TgsSongReader implements TGSongReader {
 					marker = factory.newMarker();
 					header.setMarker(marker);
 				}
-				marker.setTitle(unquote(part.substring(7)));
+				// part comes from TgsGrammar.split which already resolved quoting;
+				// running unquote() again would trim meaningful whitespace
+				marker.setTitle(part.substring(7));
 			}else if(part.startsWith("rep:o")){
 				header.setRepeatOpen(true);
 			}else if(part.startsWith("rep:c")){
@@ -345,7 +363,9 @@ public class TgsSongReader implements TGSongReader {
 				continue;
 			}
 			String key = part.substring(0, colon);
-			String val = unquote(part.substring(colon + 1));
+			// parts come from TgsGrammar.split, which already resolved CSV quoting;
+			// an extra unquote() pass would trim meaningful whitespace inside values
+			String val = part.substring(colon + 1);
 			if(key.equals("name")){
 				track.setName(val);
 			}else if(key.equals("solo")){
@@ -358,6 +378,8 @@ public class TgsSongReader implements TGSongReader {
 				if(val.length() == 6){
 					TGColorHolder.apply(track, val);
 				}
+			}else if(key.equals("off")){
+				track.setOffset(TgsGrammar.parseInt(val, 0));
 			}else if(key.equals("drums") || key.equals("bank") || key.equals("prog") || key.equals("vol") || key.equals("pan") || key.equals("cname") || key.equals("par")){
 				hasChannelValues = true;
 			}
@@ -379,21 +401,21 @@ public class TgsSongReader implements TGSongReader {
 						continue;
 					}
 					String key = part.substring(0, colon);
-					String val = part.substring(colon + 1);
+					String val = part.substring(colon + 1); // already CSV-decoded by split()
 					if(key.equals("drums")){
-						channel.setBank("0".equals(unquote(val)) ? TGChannel.DEFAULT_BANK : TGChannel.DEFAULT_PERCUSSION_BANK);
+						channel.setBank("0".equals(val) ? TGChannel.DEFAULT_BANK : TGChannel.DEFAULT_PERCUSSION_BANK);
 					}else if(key.equals("bank")){
-						channel.setBank((short)TgsGrammar.parseInt(unquote(val), TGChannel.DEFAULT_BANK));
+						channel.setBank((short)TgsGrammar.parseInt(val, TGChannel.DEFAULT_BANK));
 					}else if(key.equals("prog")){
-						channel.setProgram((short)TgsGrammar.parseInt(unquote(val), TGChannel.DEFAULT_PROGRAM));
+						channel.setProgram((short)TgsGrammar.parseInt(val, TGChannel.DEFAULT_PROGRAM));
 					}else if(key.equals("vol")){
-						channel.setVolume((short)TgsGrammar.parseInt(unquote(val), TGChannel.DEFAULT_VOLUME));
+						channel.setVolume((short)TgsGrammar.parseInt(val, TGChannel.DEFAULT_VOLUME));
 					}else if(key.equals("pan")){
-						channel.setBalance((short)TgsGrammar.parseInt(unquote(val), TGChannel.DEFAULT_BALANCE));
+						channel.setBalance((short)TgsGrammar.parseInt(val, TGChannel.DEFAULT_BALANCE));
 					}else if(key.equals("cname")){
-						channel.setName(unquote(val));
+						channel.setName(val);
 					}else if(key.equals("par")){
-						String pv = unquote(val);
+						String pv = val;
 						int eq = pv.indexOf('=');
 						if(eq > 0){
 							TGChannelParameter param = factory.newChannelParameter();

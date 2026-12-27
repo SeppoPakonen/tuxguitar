@@ -159,9 +159,19 @@ public class TgsSongWriter implements TGSongWriter {
 		if(track.getMaxFret() != TGTrack.DEFAULT_MAX_FRET){
 			appendPropRaw(props, "frets", String.valueOf(track.getMaxFret()));
 		}
+		if(track.getOffset() != 0){
+			// capo / open-position offset of the whole track
+			appendPropRaw(props, "off", String.valueOf(track.getOffset()));
+		}
 		line("  props:" + props);
 
 		writeStrings(track);
+
+		app.tuxguitar.song.models.TGLyric lyrics = track.getLyrics();
+		if(lyrics != null && (!lyrics.isEmpty() || lyrics.getFrom() != 1)){
+			// raw syllable string preserved verbatim; tokens are space/newline separated
+			line("  lyr:" + lyrics.getFrom() + "," + TgsGrammar.row(lyrics.getLyrics()));
+		}
 
 		Iterator<TGMeasure> measures = track.getMeasures();
 		while(measures.hasNext()){
@@ -245,8 +255,11 @@ public class TgsSongWriter implements TGSongWriter {
 			appendHeaderPart(header, "rep:c" + measure.getRepeatClose());
 		}
 		TGMarker marker = measure.getMarker();
-		if(marker != null && marker.getTitle() != null && marker.getTitle().length() > 0){
-			appendHeaderPart(header, "marker:" + TgsGrammar.row(marker.getTitle()));
+		if(marker != null){
+			// emit for empty titles too: a present-but-unnamed marker still renders
+			// as a rehearsal mark in MusicXML, so dropping it would lose information
+			String title = marker.getTitle() == null ? "" : marker.getTitle();
+			appendHeaderPart(header, "marker:" + TgsGrammar.row(title));
 		}
 		if(measure.getTripletFeel() != TGMeasureHeader.TRIPLET_FEEL_NONE){
 			appendHeaderPart(header, "feel:t" + measure.getTripletFeel());
@@ -482,11 +495,9 @@ public class TgsSongWriter implements TGSongWriter {
 		}
 		TGEffectHarmonic harmonic = effect.getHarmonic();
 		if(harmonic != null){
-			if(harmonic.getType() == TGEffectHarmonic.TYPE_NATURAL){
-				appendCode(sb, "hb:0");
-			}else{
-				appendCode(sb, "hb:" + harmonic.getType() + ":" + harmonic.getData());
-			}
+			// always emit type and data: TYPE_NATURAL is 1 (not 0) and natural
+			// harmonics carry a frequency-table index in data that MusicXML needs
+			appendCode(sb, "hb:" + harmonic.getType() + ":" + harmonic.getData());
 		}
 		TGEffectGrace grace = effect.getGrace();
 		if(grace != null){

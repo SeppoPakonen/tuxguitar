@@ -30,6 +30,7 @@ import app.tuxguitar.song.models.TGSong;
  *                        structure below each source folder is preserved
  *   -R, --recursive      recurse into sub-directories of source folders
  *   -f, --formats LIST   comma-separated subset: tgs,mxltg,mxltgs (default: all)
+ *   -i, --inputs LIST    input extensions to pick up (default: tg,tgs)
  *   -h, --help           show this help
  */
 public class TgsBatchConverter {
@@ -39,6 +40,7 @@ public class TgsBatchConverter {
 	private File outputRoot;
 	private boolean recursive;
 	private List<String> formats = new ArrayList<String>();
+	private List<String> inputExtensions = new ArrayList<String>();
 
 	public static void main(String[] args) {
 		TgsBatchConverter converter = new TgsBatchConverter();
@@ -58,6 +60,16 @@ public class TgsBatchConverter {
 					String trimmed = format.trim();
 					if (!trimmed.isEmpty()) {
 						converter.formats.add(trimmed);
+					}
+				}
+			} else if ("-i".equals(arg) || "--inputs".equals(arg)) {
+				for(String extension : nextArg(args, ++i, arg).split(",")){
+					String trimmed = extension.trim().toLowerCase();
+					while (trimmed.startsWith(".")) {
+						trimmed = trimmed.substring(1);
+					}
+					if (!trimmed.isEmpty()) {
+						converter.inputExtensions.add(trimmed);
 					}
 				}
 			} else if (arg.startsWith("-")) {
@@ -271,7 +283,8 @@ public class TgsBatchConverter {
 
 	private boolean isSongFile(File file) {
 		String name = file.getName().toLowerCase();
-		for(String extension : TG_EXTENSIONS){
+		String[] extensions = inputExtensions.isEmpty() ? TG_EXTENSIONS : inputExtensions.toArray(new String[0]);
+		for(String extension : extensions){
 			if (name.endsWith("." + extension)) {
 				return true;
 			}
@@ -333,6 +346,7 @@ public class TgsBatchConverter {
 		System.out.println("  -o, --output DIR    output root (default: ./converted)");
 		System.out.println("  -R, --recursive     recurse into sub-directories");
 		System.out.println("  -f, --formats LIST  comma-separated: tgs,mxltg,mxltgs");
+		System.out.println("  -i, --inputs LIST   input extensions to pick up (default: tg,tgs)");
 		System.out.println("  -h, --help          show this help");
 	}
 }

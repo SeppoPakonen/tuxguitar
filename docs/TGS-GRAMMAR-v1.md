@@ -135,12 +135,24 @@ differs from the sketch above in these concrete points:
 - Note-row position cell is decimal quarters from the measure start, fraction digits
   per-mille of a quarter (rounded, not truncated).
 - Velocity rides in the `eff` cell as `v<n>` (MIDI velocity int), emitted only when
-  != `TGVelocities.DEFAULT`.
+  != `TGVelocities.DEFAULT`. Harmonics always carry both fields: `hb:<type>:<data>`
+  (TYPE_NATURAL is 1, and natural harmonics use data as a frequency-table index).
 - Beat annotation text (`TGBeat.getText()`) is a dedicated row inside the notes block:
   `<pos>,-1,-,-,-,tx:<text>`; the CSV quoting rules apply to the payload.
+- Track lyrics (`TGTrack.getLyrics()`, raw syllable string + start offset) are stored
+  as one track-scoped line: `lyr:<from>,<raw>` with the raw string CSV-quoted.
+- Track capo/open-position offset is the track prop `off:<n>`, emitted only when != 0.
+- Measure markers are emitted whenever a marker object exists, including empty titles
+  (an unnamed marker still renders as a rehearsal mark in MusicXML).
 - Pure-rest beats are single rows with `-` string/value cells carrying the duration
   (as specified in §2); the reader marks such voices non-empty so that downstream
   normalization (`updatePreciseStart`) does not discard the beat.
+- Quoting escapes `\n` AND `\r` as two-character sequences inside quoted cells (a bare
+  CR would otherwise terminate the physical line at read time); `split()` decodes both
+  for quoted cells only, so literal backslash sequences in unquoted cells survive.
+- Values consumed after `TgsGrammar.split()` must not be passed through another
+  unquote/trim pass — split already resolves quoting, and trimming would eat
+  meaningful whitespace inside values such as `"Lead "` or marker `"- "`.
 
 Verified 2026-12-27: for the 13-song "01 Freshman" album (plus duplicates, 39 inputs),
 MusicXML exported directly from `.tg` and MusicXML exported after `.tg -> .tgs -> read`
