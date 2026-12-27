@@ -84,11 +84,25 @@ public final class TGQCMetrics {
 	 * Drum pattern variety: distinct bar patterns divided by non-empty bars.
 	 * A kit repeating one comp all song scores near 0; varied writing approaches 1.
 	 * Returns {uniqueBars, nonEmptyBars, ratio}.
+	 *
+	 * Keys carry measure-relative sixteenth-quantized positions and percussion
+	 * pitch only - no velocity, no absolute ticks: velocity jitter, tempo-map
+	 * drift and unreliable GP3/GP4 measure-header starts all made every bar
+	 * unique in measurements (ratio pinned at 1.00 even on one-comp songs),
+	 * destroying discrimination. Positions are normalized per measure against
+	 * that measure's first note onset.
 	 */
 	public static double[] drumBarVariety(TrackInfo drums) {
+		Map<Integer, Long> measureFirstTick = new HashMap<Integer, Long>();
+		for (NoteRec note : drums.notes) {
+			Long first = measureFirstTick.get(Integer.valueOf(note.measure));
+			if (first == null || note.tick < first.longValue()) {
+				measureFirstTick.put(Integer.valueOf(note.measure), Long.valueOf(note.tick));
+			}
+		}
 		Map<Integer, Set<String>> bars = new HashMap<Integer, Set<String>>();
 		for (NoteRec note : drums.notes) {
-			String key = quantize(note.tick) + ":" + (note.velocity / 32);
+			String key = ((note.tick - measureFirstTick.get(Integer.valueOf(note.measure)).longValue()) / DRUM_GRID) + ":" + note.pitch;
 			Set<String> bar = bars.get(Integer.valueOf(note.measure));
 			if (bar == null) {
 				bar = new HashSet<String>();

@@ -2,6 +2,7 @@ package app.tuxguitar.autoqc.gui;
 
 import java.io.File;
 import java.net.URI;
+import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
@@ -22,7 +23,9 @@ import app.tuxguitar.app.view.util.TGDialogUtil;
 import app.tuxguitar.autoqc.AutoQCReport;
 import app.tuxguitar.autoqc.TGAutoQCEngine;
 import app.tuxguitar.autoqc.classify.TGAutoQCClassifier.Result;
+import app.tuxguitar.autoqc.classify.TGCategory;
 import app.tuxguitar.autoqc.packs.TGCheckResult;
+import app.tuxguitar.autoqc.richness.TGRichnessMetrics;
 import app.tuxguitar.document.TGDocumentManager;
 import app.tuxguitar.event.TGEvent;
 import app.tuxguitar.event.TGEventListener;
@@ -35,14 +38,15 @@ import app.tuxguitar.ui.event.UISelectionListener;
 import app.tuxguitar.ui.layout.UITableLayout;
 import app.tuxguitar.ui.widget.UIButton;
 import app.tuxguitar.ui.widget.UICheckBox;
+import app.tuxguitar.ui.widget.UIDropDownSelect;
 import app.tuxguitar.ui.widget.UILabel;
 import app.tuxguitar.ui.widget.UIPanel;
 import app.tuxguitar.ui.widget.UIReadOnlyTextBox;
+import app.tuxguitar.ui.widget.UISelectItem;
 import app.tuxguitar.ui.widget.UITabFolder;
 import app.tuxguitar.ui.widget.UITabItem;
 import app.tuxguitar.ui.widget.UITextField;
 import app.tuxguitar.ui.widget.UIWindow;
-import app.tuxguitar.ui.widget.UIWrapLabel;
 import app.tuxguitar.util.TGContext;
 import app.tuxguitar.util.TGSynchronizer;
 import app.tuxguitar.util.configuration.TGConfigManager;
@@ -61,15 +65,19 @@ public class TGAutoQCWindow implements TGEventListener {
 	private static final String KEY_AUTO_REFRESH = "autoRefresh";
 	private static final long AUTO_REFRESH_DEBOUNCE_MS = 10000L;
 	private static final long POLL_INTERVAL_MS = 2000L;
+	/** Sentinel dropdown value enabling the free-text "other" category field. */
+	private static final String CATEGORY_OTHER = "__other";
 
 	private TGContext context;
 	private TGConfigManager config;
 
 	private UIWindow dialog;
 	private UILabel scoreLabel;
-	private UITextField categoryField;
+	private UIDropDownSelect<String> categorySelect;
+	private UITextField categoryCustomField;
 	private UILabel confidenceLabel;
-	private UIWrapLabel rationaleLabel;
+	private UILabel richnessLabel;
+	private UIReadOnlyTextBox rationaleBox;
 	private UIReadOnlyTextBox findingsBox;
 	private UICheckBox autoRefreshCheck;
 	private UIButton runButton;
@@ -125,19 +133,21 @@ public class TGAutoQCWindow implements TGEventListener {
 				TGAutoQCWindow.this.run();
 			}
 		});
-		headerLayout.set(this.runButton, 1, 2, UITableLayout.ALIGN_RIGHT, UITableLayout.ALIGN_CENTER, false, false);
+		headerLayout.set(this.runButton, 1, 2, UITableLayout.ALIGN_RIGHT, UITableLayout.ALIGN_CENTER, false, false, 1, 1, 90f, null, null);
+		headerLayout.set(this.runButton, UITableLayout.MARGIN_RIGHT, 0f);
 
 		//------------------TABS--------------------------
 		UITableLayout tabsLayout = new UITableLayout();
 		UIPanel tabsPanel = uiFactory.createPanel(this.dialog, false);
 		tabsPanel.setLayout(tabsLayout);
-		dialogLayout.set(tabsPanel, 2, 1, UITableLayout.ALIGN_FILL, UITableLayout.ALIGN_FILL, true, true, 1, 1, 520f, 320f, null);
+		dialogLayout.set(tabsPanel, 2, 1, UITableLayout.ALIGN_FILL, UITableLayout.ALIGN_FILL, true, true, 1, 1, 680f, 400f, null);
 
 		final UITabFolder tabFolder = uiFactory.createTabFolder(tabsPanel, false);
 		tabsLayout.set(tabFolder, 1, 1, UITableLayout.ALIGN_FILL, UITableLayout.ALIGN_FILL, true, true);
 
 		this.qualityTab = tabFolder.createTab();
 		buildQualityTab(uiFactory, this.qualityTab);
+		populateCategoryItems(null);
 		this.findingsTab = tabFolder.createTab();
 		buildFindingsTab(uiFactory, this.findingsTab);
 		tabFolder.setSelectedIndex(0);
@@ -204,17 +214,46 @@ public class TGAutoQCWindow implements TGEventListener {
 		this.categoryTitleLabel = uiFactory.createLabel(content);
 		layout.set(this.categoryTitleLabel, 1, 1, UITableLayout.ALIGN_LEFT, UITableLayout.ALIGN_CENTER, false, false);
 
-		this.categoryField = uiFactory.createTextField(content);
-		layout.set(this.categoryField, 1, 2, UITableLayout.ALIGN_FILL, UITableLayout.ALIGN_CENTER, true, false);
+		this.categorySelect = uiFactory.createDropDownSelect(content);
+		this.categorySelect.addSelectionListener(new UISelectionListener() {
+			public void onSelect(UISelectionEvent event) {
+				boolean other = CATEGORY_OTHER.equals(TGAutoQCWindow.this.categorySelect.getSelectedValue());
+				TGAutoQCWindow.this.categoryCustomField.setEnabled(other);
+			}
+		});
+		layout.set(this.categorySelect, 1, 2, UITableLayout.ALIGN_FILL, UITableLayout.ALIGN_CENTER, true, false);
+
+		// free-text field stays disabled until "other" is picked from the dropdown
+		this.categoryCustomField = uiFactory.createTextField(content);
+		this.categoryCustomField.setEnabled(false);
+		layout.set(this.categoryCustomField, 1, 3, UITableLayout.ALIGN_FILL, UITableLayout.ALIGN_CENTER, true, false);
 
 		this.confidenceLabel = uiFactory.createLabel(content);
-		layout.set(this.confidenceLabel, 2, 1, UITableLayout.ALIGN_LEFT, UITableLayout.ALIGN_TOP, true, false, 1, 2);
+		layout.set(this.confidenceLabel, 2, 1, UITableLayout.ALIGN_LEFT, UITableLayout.ALIGN_TOP, true, false, 1, 3);
+
+		this.richnessLabel = uiFactory.createLabel(content);
+		layout.set(this.richnessLabel, 3, 1, UITableLayout.ALIGN_LEFT, UITableLayout.ALIGN_TOP, true, false, 1, 3);
 
 		this.rationaleTitleLabel = uiFactory.createLabel(content);
-		layout.set(this.rationaleTitleLabel, 3, 1, UITableLayout.ALIGN_LEFT, UITableLayout.ALIGN_TOP, false, false);
+		layout.set(this.rationaleTitleLabel, 4, 1, UITableLayout.ALIGN_LEFT, UITableLayout.ALIGN_TOP, false, false);
 
-		this.rationaleLabel = uiFactory.createWrapLabel(content);
-		layout.set(this.rationaleLabel, 4, 1, UITableLayout.ALIGN_FILL, UITableLayout.ALIGN_TOP, true, true, 1, 2);
+		// read-only text box wraps automatically (SWT WRAP) and scrolls vertically
+		this.rationaleBox = uiFactory.createReadOnlyTextBox(content, true, false);
+		layout.set(this.rationaleBox, 5, 1, UITableLayout.ALIGN_FILL, UITableLayout.ALIGN_TOP, true, true, 1, 3);
+	}
+
+	private void populateCategoryItems(String selectedValue) {
+		if(isDisposed() || this.categorySelect == null){
+			return;
+		}
+		this.categorySelect.removeItems();
+		for(TGCategory category : TGCategory.values()){
+			this.categorySelect.addItem(new UISelectItem<String>(category.getLabel(), category.getLabel()));
+		}
+		this.categorySelect.addItem(new UISelectItem<String>(TuxGuitar.getProperty("autoqc.category.other"), CATEGORY_OTHER));
+		if(selectedValue != null){
+			this.categorySelect.setSelectedValue(selectedValue);
+		}
 	}
 
 	private void buildFindingsTab(UIFactory uiFactory, UITabItem tab) {
@@ -244,11 +283,37 @@ public class TGAutoQCWindow implements TGEventListener {
 
 		this.scoreLabel.setText(TuxGuitar.getProperty("autoqc.score") + ": "
 			+ report.getScore() + "/100 (" + report.getGrade() + ")");
-		this.categoryField.setText(classify.category.getLabel());
+
+		String categoryLabel = classify.category.getLabel();
+		boolean knownCategory = false;
+		for(TGCategory category : TGCategory.values()){
+			if(category.getLabel().equals(categoryLabel)){
+				knownCategory = true;
+				break;
+			}
+		}
+		if(knownCategory){
+			this.populateCategoryItems(categoryLabel);
+			this.categoryCustomField.setEnabled(false);
+			this.categoryCustomField.setText("");
+		}else{
+			this.populateCategoryItems(CATEGORY_OTHER);
+			this.categoryCustomField.setEnabled(true);
+			this.categoryCustomField.setText(categoryLabel);
+		}
+
 		this.confidenceLabel.setText(TuxGuitar.getProperty("autoqc.confidence") + ": "
 			+ Math.round(classify.confidence * 100) / 100.0
 			+ "  [" + join(report.getPacks(), ", ") + "]  " + report.getDurationMs() + " ms");
-		this.rationaleLabel.setText(join(classify.rationale, "; "));
+
+		Map<String, Double> richness = TGRichnessMetrics.dimensions(report.getView());
+		this.richnessLabel.setText(TuxGuitar.getProperty("autoqc.richness") + ": "
+			+ Math.round(TGRichnessMetrics.compositeIndex(richness)) + "/100"
+			+ "  tiheys " + fmt(richness, TGRichnessMetrics.DIM_NOTE_DENSITY) + "/tahti"
+			+ "  baarimonimuotoisuus " + fmt(richness, TGRichnessMetrics.DIM_BAR_VARIETY)
+			+ "  polyfonia " + fmt(richness, TGRichnessMetrics.DIM_POLYPHONY));
+
+		this.rationaleBox.setText(join(classify.rationale, "; "));
 
 		StringBuilder findings = new StringBuilder();
 		int fails = 0;
@@ -263,7 +328,8 @@ public class TGAutoQCWindow implements TGEventListener {
 				infos ++;
 			}
 			findings.append('[').append(check.severity.toUpperCase()).append("] ");
-			findings.append(check.packId).append('.').append(check.id).append(": ");
+			// check ids already carry their pack prefix; only add it when missing
+			findings.append(check.id.startsWith(check.packId) ? check.id : check.packId + "." + check.id).append(": ");
 			findings.append(check.message);
 			if(check.fixHint != null){
 				findings.append("  -> ").append(check.fixHint);
@@ -280,9 +346,11 @@ public class TGAutoQCWindow implements TGEventListener {
 
 	private void renderEmpty(String note) {
 		this.scoreLabel.setText(TuxGuitar.getProperty("autoqc.not-run"));
-		this.categoryField.setText("");
+		this.categoryCustomField.setEnabled(false);
+		this.categoryCustomField.setText("");
 		this.confidenceLabel.setText("");
-		this.rationaleLabel.setText("");
+		this.richnessLabel.setText("");
+		this.rationaleBox.setText("");
 		this.findingsBox.setText(note);
 		this.dialog.layout();
 	}
@@ -345,6 +413,14 @@ public class TGAutoQCWindow implements TGEventListener {
 
 	// ---------------------------------------------------------------- helpers
 
+	private static String fmt(Map<String, Double> dims, String key) {
+		Double value = dims.get(key);
+		if(value == null){
+			return "-";
+		}
+		return String.valueOf(Math.round(value.doubleValue() * 100) / 100.0);
+	}
+
 	private static String join(Iterable<?> values, String separator) {
 		StringBuilder joined = new StringBuilder();
 		for(Object value : values){
@@ -385,6 +461,8 @@ public class TGAutoQCWindow implements TGEventListener {
 			this.runButton.setText(TuxGuitar.getProperty("autoqc.run.button"));
 			this.categoryTitleLabel.setText(TuxGuitar.getProperty("autoqc.category"));
 			this.rationaleTitleLabel.setText(TuxGuitar.getProperty("autoqc.rationale"));
+			String selectedCategory = this.categorySelect != null ? this.categorySelect.getSelectedValue() : null;
+			this.populateCategoryItems(selectedCategory);
 			this.autoRefreshCheck.setText(TuxGuitar.getProperty("autoqc.auto-refresh"));
 			if(layout){
 				this.dialog.layout();

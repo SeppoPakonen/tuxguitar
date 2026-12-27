@@ -14,7 +14,8 @@ import app.tuxguitar.autoqc.packs.TGCheckResult;
  */
 public class AutoQCReport {
 
-	public static final String RULE_VERSION = "v1";
+	/** v2 adds the richness dimension block to the report contract */
+	public static final String RULE_VERSION = "v2";
 
 	private Result classify;
 	private List<TGCheckResult> checks = new ArrayList<TGCheckResult>();
@@ -91,6 +92,14 @@ public class AutoQCReport {
 		root.put("score", Integer.valueOf(score));
 		root.put("grade", getGrade());
 		root.put("packs", packs);
+
+		Map<String, Object> richness = new LinkedHashMap<String, Object>();
+		Map<String, Double> dims = app.tuxguitar.autoqc.richness.TGRichnessMetrics.dimensions(view);
+		for (Map.Entry<String, Double> entry : dims.entrySet()) {
+			richness.put(entry.getKey(), entry.getValue());
+		}
+		richness.put("index", Double.valueOf(app.tuxguitar.autoqc.richness.TGRichnessMetrics.compositeIndex(dims)));
+		root.put("richness", richness);
 
 		List<Object> checkList = new ArrayList<Object>();
 		for (TGCheckResult check : checks) {
