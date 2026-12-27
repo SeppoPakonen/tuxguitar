@@ -49,6 +49,7 @@
 		<module>../../TuxGuitar-tuner</module>
 		<module>../../TuxGuitar-svg</module>
 		<module>../../TuxGuitar-tgs</module>
+		<module>../../TuxGuitar-mcp</module>
 		<module>../../TuxGuitar-image-swt</module>
 		<module>../../TuxGuitar-synth</module>
 		<module>../../TuxGuitar-synth-gervill</module>

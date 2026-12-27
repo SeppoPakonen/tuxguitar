@@ -1,0 +1,5 @@
+### Plugin Information ###
+plugin.name=MCP server extension
+plugin.description=Exposes song inspection and editing operations as MCP (Model Context Protocol) tools over a loopback HTTP endpoint, so AI agents can drive the running editor. Toggle from the Tools menu; port and enable state persist in the tuxguitar-mcp config. See docs/MCP-EXTENSION.md.
+plugin.author=SeppoPakonen
+plugin.version=1.0
