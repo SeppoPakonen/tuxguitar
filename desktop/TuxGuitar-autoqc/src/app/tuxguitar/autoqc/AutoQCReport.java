@@ -1,0 +1,113 @@
+package app.tuxguitar.autoqc;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import app.tuxguitar.autoqc.classify.TGAutoQCClassifier.Result;
+import app.tuxguitar.autoqc.packs.TGCheckResult;
+
+/**
+ * The AutoQC result object: category verdict + quality score + the detailed,
+ * agent-actionable finding list. Serialized through {@link TGAutoQCJson}.
+ */
+public class AutoQCReport {
+
+	public static final String RULE_VERSION = "v1";
+
+	private Result classify;
+	private List<TGCheckResult> checks = new ArrayList<TGCheckResult>();
+	private List<String> packs = new ArrayList<String>();
+	private int score = 100;
+	private long durationMs;
+	private TGQCSongView view;
+
+	/** The view the engine analysed - kept so callers can serialize without rebuilding it. */
+	public TGQCSongView getView() {
+		return view;
+	}
+
+	public void setView(TGQCSongView view) {
+		this.view = view;
+	}
+
+	public Result getClassify() {
+		return classify;
+	}
+
+	public void setClassify(Result classify) {
+		this.classify = classify;
+	}
+
+	public List<TGCheckResult> getChecks() {
+		return checks;
+	}
+
+	public List<String> getPacks() {
+		return packs;
+	}
+
+	public int getScore() {
+		return score;
+	}
+
+	public void setScore(int score) {
+		this.score = score;
+	}
+
+	public long getDurationMs() {
+		return durationMs;
+	}
+
+	public void setDurationMs(long durationMs) {
+		this.durationMs = durationMs;
+	}
+
+	public String getGrade() {
+		return score >= 80 ? "good" : score >= 60 ? "ok" : "poor";
+	}
+
+	public Map<String, Object> toMap(TGQCSongView view) {
+		Map<String, Object> root = new LinkedHashMap<String, Object>();
+		root.put("engine", "tuxguitar-autoqc");
+		root.put("ruleVersion", RULE_VERSION);
+		root.put("durationMs", Long.valueOf(durationMs));
+
+		Map<String, Object> song = new LinkedHashMap<String, Object>();
+		song.put("title", view.getTitle());
+		song.put("artist", view.getArtist());
+		song.put("tracks", Integer.valueOf(view.getTrackCount()));
+		song.put("measures", Integer.valueOf(view.getTotalMeasures()));
+		song.put("notes", Integer.valueOf(view.totalNotes()));
+		root.put("song", song);
+
+		root.put("category", classify.category.getLabel());
+		root.put("confidence", Double.valueOf(classify.confidence));
+		root.put("rationale", classify.rationale);
+		root.put("drumsOnly", Boolean.valueOf(classify.drumsOnly));
+		root.put("singleInstrument", Boolean.valueOf(classify.singleInstrument));
+
+		root.put("score", Integer.valueOf(score));
+		root.put("grade", getGrade());
+		root.put("packs", packs);
+
+		List<Object> checkList = new ArrayList<Object>();
+		for (TGCheckResult check : checks) {
+			Map<String, Object> entry = new LinkedHashMap<String, Object>();
+			entry.put("id", check.id);
+			entry.put("pack", check.packId);
+			entry.put("severity", check.severity);
+			entry.put("message", check.message);
+			entry.put("fixHint", check.fixHint);
+			entry.put("metric", check.metric);
+			checkList.add(entry);
+		}
+		root.put("checks", checkList);
+		return root;
+	}
+
+	public String toJson(TGQCSongView view) {
+		return TGAutoQCJson.write(toMap(view));
+	}
+}

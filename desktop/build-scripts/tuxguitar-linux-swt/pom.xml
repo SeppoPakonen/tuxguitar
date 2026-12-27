@@ -50,6 +50,7 @@
 		<module>../../TuxGuitar-svg</module>
 		<module>../../TuxGuitar-tgs</module>
 		<module>../../TuxGuitar-mcp</module>
+		<module>../../TuxGuitar-autoqc</module>
 		<module>../../TuxGuitar-image-swt</module>
 		<module>../../TuxGuitar-synth</module>
 		<module>../../TuxGuitar-synth-gervill</module>
@@ -163,6 +164,12 @@
 									<groupId>${project.groupId}</groupId>
 									<artifactId>tuxguitar-ascii</artifactId>
 									<destFileName>tuxguitar-ascii.jar</destFileName>
+									<outputDirectory>${project.build.directory}/${project.finalName}/share/plugins</outputDirectory>
+								</artifactItem>
+								<artifactItem>
+									<groupId>${project.groupId}</groupId>
+									<artifactId>tuxguitar-autoqc</artifactId>
+									<destFileName>tuxguitar-autoqc.jar</destFileName>
 									<outputDirectory>${project.build.directory}/${project.finalName}/share/plugins</outputDirectory>
 								</artifactItem>
 								<artifactItem>

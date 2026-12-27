@@ -128,6 +128,7 @@ public class MCPTools {
 		registerComposition();
 		registerMusicXml();
 		registerFiles();
+		registerAutoQc();
 	}
 
 	public static void init(TGContext ctx) {
@@ -1426,6 +1427,26 @@ public class MCPTools {
 			return null;
 		}
 		return new File(uri).getAbsolutePath();
+	}
+
+	// ---------------------------------------------------------------- autoqc
+
+	private static void registerAutoQc() {
+		TOOLS.add(new ToolDef("auto_qc_song",
+			"Run the AutoQC engine over the currently open song: mechanical category classification "
+				+ "(rock/metal/pop/jazz/hiphop-rap/acoustic band, classic, choir/acapella, guitar/bass/drums/piano lessons) "
+				+ "plus every matching rule pack and its Lua script checks. Strictly read-only. Returns "
+				+ "{category, confidence, rationale[], score, grade, packs[], checks[]} where each check has id/severity/"
+				+ "message/fixHint - fixHint names the MCP tool that can act on the finding. The bound file path (when the "
+				+ "song came from disk) feeds keyword signals such as 'exercise'.",
+			new SchemaBuilder().build(), true, new Handler(){
+				public Object call(Map<String, Object> args) throws Exception {
+					TGSong song = song();
+					app.tuxguitar.autoqc.AutoQCReport report = app.tuxguitar.autoqc.TGAutoQCEngine
+						.run(song, currentDocumentFilePath());
+					return report.toMap(report.getView());
+				}
+			}));
 	}
 
 	// ---------------------------------------------------------------- musicxml
