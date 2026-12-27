@@ -1,6 +1,13 @@
 package app.tuxguitar.mcp;
 
 import app.tuxguitar.app.TuxGuitar;
+import app.tuxguitar.app.action.impl.file.TGReadURLAction;
+import app.tuxguitar.app.action.impl.file.TGWriteFileAction;
+import app.tuxguitar.app.action.impl.marker.TGRemoveMarkerAction;
+import app.tuxguitar.app.action.impl.marker.TGUpdateMarkerAction;
+import app.tuxguitar.app.document.TGDocument;
+import app.tuxguitar.app.document.TGDocumentListManager;
+import app.tuxguitar.app.util.TGFileUtils;
 import app.tuxguitar.app.ui.TGApplication;
 import app.tuxguitar.app.view.component.tab.Caret;
 import app.tuxguitar.app.view.component.tab.TablatureEditor;
@@ -8,15 +15,25 @@ import app.tuxguitar.document.TGDocumentContextAttributes;
 import app.tuxguitar.document.TGDocumentManager;
 import app.tuxguitar.editor.action.TGActionProcessor;
 import app.tuxguitar.editor.action.channel.TGUpdateChannelAction;
+import app.tuxguitar.editor.action.composition.TGChangeTempoAction;
 import app.tuxguitar.editor.action.duration.TGSetDurationAction;
+import app.tuxguitar.editor.action.note.TGChangeVelocityAction;
+import app.tuxguitar.editor.action.note.TGDeleteNoteAction;
+import app.tuxguitar.editor.action.note.TGInsertChordAction;
 import app.tuxguitar.editor.action.track.TGSetTrackLyricsAction;
 import app.tuxguitar.graphics.control.TGMeasureImpl;
 import app.tuxguitar.graphics.control.TGTrackImpl;
+import app.tuxguitar.io.base.TGFileFormat;
+import app.tuxguitar.io.base.TGFileFormatManager;
+import app.tuxguitar.io.base.TGFileFormatUtils;
 import app.tuxguitar.song.factory.TGFactory;
 import app.tuxguitar.song.managers.TGSongManager;
 import app.tuxguitar.song.models.TGBeat;
 import app.tuxguitar.song.models.TGChannel;
+import app.tuxguitar.song.models.TGChord;
+import app.tuxguitar.song.models.TGColor;
 import app.tuxguitar.song.models.TGDivisionType;
+import app.tuxguitar.util.TGBeatRange;
 import app.tuxguitar.song.models.TGDuration;
 import app.tuxguitar.song.models.effects.TGEffectBend;
 import app.tuxguitar.song.models.effects.TGEffectGrace;
@@ -40,11 +57,16 @@ import app.tuxguitar.song.models.TGVelocities;
 import app.tuxguitar.song.models.TGVoice;
 import app.tuxguitar.ui.UIApplication;
 import app.tuxguitar.util.TGContext;
+import app.tuxguitar.util.TGNoteRange;
 import app.tuxguitar.util.TGSynchronizer;
 import app.tuxguitar.util.error.TGErrorHandler;
 
+import java.io.File;
+import java.net.URI;
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -101,8 +123,11 @@ public class MCPTools {
 		registerHistory();
 		registerTrackEditing();
 		registerNoteEditing();
+		registerNoteOperations();
 		registerLyrics();
+		registerComposition();
 		registerMusicXml();
+		registerFiles();
 	}
 
 	public static void init(TGContext ctx) {
@@ -353,13 +378,31 @@ public class MCPTools {
 		processor.process();
 	}
 
+	/** Synchronous dispatch with exception capture: callers run inside ui(), so failures surface as tool errors instead of silent log lines. */
+	private static void processActionSync(String actionName, Object... attributePairs) throws Exception {
+		TGActionProcessor processor = new TGActionProcessor(context, actionName);
+		for(int i = 0 ; i + 1 < attributePairs.length ; i += 2 ){
+			processor.setAttribute((String)attributePairs[i], attributePairs[i + 1]);
+		}
+		final Throwable[] caught = new Throwable[1];
+		processor.setErrorHandler(new TGErrorHandler(){
+			public void handleError(Throwable throwable){
+				caught[0] = throwable;
+			}
+		});
+		processor.processOnCurrentThread();
+		if(caught[0] != null){
+			throw new Exception(rootMessage(caught[0]), caught[0]);
+		}
+	}
+
 	// ---------------------------------------------------------------- registrations
 
 	private static void registerStatus() {
 		TOOLS.add(new ToolDef("mcp_status",
 			"Server state of the TuxGuitar MCP bridge: whether it is running, the port, and the persisted enable preference. Does not require an open song.",
 			new SchemaBuilder().build(), false, new Handler(){
-				public Object call(Map<String, Object> args) {
+				public Object call(Map<String, Object> args) throws Exception {
 					Map<String, Object> status = new LinkedHashMap<String, Object>();
 					status.put("module", "tuxguitar-mcp");
 					status.put("version", MCPServer.VERSION);
@@ -376,7 +419,7 @@ public class MCPTools {
 		TOOLS.add(new ToolDef("get_song_info",
 			"Metadata and shape of the song currently loaded in the focused editor tab: title/author/etc., track count, highest measure number. Call this first to orient.",
 			new SchemaBuilder().build(), true, new Handler(){
-				public Object call(Map<String, Object> args) {
+				public Object call(Map<String, Object> args) throws Exception {
 					TGSong song = song();
 					Map<String, Object> info = new LinkedHashMap<String, Object>();
 					info.put("title", song.getName());
@@ -406,7 +449,7 @@ public class MCPTools {
 		TOOLS.add(new ToolDef("list_tracks",
 			"All tracks of the current song with channel/instrument data: number, name, MIDI channel (id/bank/program/volume/balance), mute/solo/percussion flags, capo offset, max fret, string tunings, measure count and lyric start measure. 'number' is the identifier used by every other tool.",
 			new SchemaBuilder().build(), true, new Handler(){
-				public Object call(Map<String, Object> args) {
+				public Object call(Map<String, Object> args) throws Exception {
 					List<Object> list = new ArrayList<Object>();
 					Iterator<TGTrack> tracks = song().getTracks();
 					int index = 0;
@@ -464,7 +507,7 @@ public class MCPTools {
 		TOOLS.add(new ToolDef("get_caret",
 			"The current editor focus: focused track number, measure number, string, and position (ticks plus quarters). Reflects what a human sees selected right now.",
 			new SchemaBuilder().build(), true, new Handler(){
-				public Object call(Map<String, Object> args) {
+				public Object call(Map<String, Object> args) throws Exception {
 					Caret caret = caret();
 					Map<String, Object> focus = new LinkedHashMap<String, Object>();
 					focus.put("track", caret.getTrack() != null ? caret.getTrack().getNumber() : null);
@@ -484,7 +527,7 @@ public class MCPTools {
 				.integer("track", "track number (see list_tracks)")
 				.integer("measure", "measure number")
 				.build(), true, new Handler(){
-				public Object call(Map<String, Object> args) {
+				public Object call(Map<String, Object> args) throws Exception {
 					int trackNumber = intArg(args, "track");
 					int measureNumber = intArg(args, "measure");
 					TGTrack track = trackByNumber(trackNumber);
@@ -498,7 +541,7 @@ public class MCPTools {
 			new SchemaBuilder()
 				.integer("track", "track number")
 				.build(), true, new Handler(){
-				public Object call(Map<String, Object> args) {
+				public Object call(Map<String, Object> args) throws Exception {
 					int trackNumber = intArg(args, "track");
 					TGTrack track = trackByNumber(trackNumber);
 					return lyricMapping(track);
@@ -512,7 +555,7 @@ public class MCPTools {
 			new SchemaBuilder()
 				.integer("track", "track number to focus")
 				.build(), true, new Handler(){
-				public Object call(Map<String, Object> args) {
+				public Object call(Map<String, Object> args) throws Exception {
 					int trackNumber = intArg(args, "track");
 					TGTrack track = trackByNumber(trackNumber);
 					processAction("action.track.goto", TGDocumentContextAttributes.ATTRIBUTE_TRACK, track);
@@ -532,7 +575,7 @@ public class MCPTools {
 				.optionalInteger("string", "string number (default: current or first)")
 				.optionalBoolean("keepSelection", "true to keep an existing selection (default false)")
 				.build(), true, new Handler(){
-				public Object call(Map<String, Object> args) {
+				public Object call(Map<String, Object> args) throws Exception {
 					int trackNumber = intArg(args, "track");
 					int measureNumber = intArg(args, "measure");
 					Integer beatIndex = optIntArg(args, "beat");
@@ -587,7 +630,7 @@ public class MCPTools {
 		TOOLS.add(new ToolDef("undo",
 			"Undo the last undoable editor action (the same buffer Ctrl+Z uses): recovers from a bad tool call. Actions applied outside the action system (set_track_flag) are NOT undoable.",
 			new SchemaBuilder().build(), true, new Handler(){
-				public Object call(Map<String, Object> args) {
+				public Object call(Map<String, Object> args) throws Exception {
 					processAction("action.edit.undo");
 					Map<String, Object> result = new LinkedHashMap<String, Object>();
 					result.put("ok", true);
@@ -599,7 +642,7 @@ public class MCPTools {
 		TOOLS.add(new ToolDef("redo",
 			"Redo the last undone editor action (Ctrl+Y / Ctrl+Shift+Z equivalent).",
 			new SchemaBuilder().build(), true, new Handler(){
-				public Object call(Map<String, Object> args) {
+				public Object call(Map<String, Object> args) throws Exception {
 					processAction("action.edit.redo");
 					Map<String, Object> result = new LinkedHashMap<String, Object>();
 					result.put("ok", true);
@@ -620,7 +663,7 @@ public class MCPTools {
 				.optionalInteger("bank", "0-127")
 				.optionalString("instrumentName", "new instrument name")
 				.build(), true, new Handler(){
-				public Object call(Map<String, Object> args) {
+				public Object call(Map<String, Object> args) throws Exception {
 					int trackNumber = intArg(args, "track");
 					TGSong song = song();
 					TGTrack track = trackByNumber(trackNumber);
@@ -680,7 +723,7 @@ public class MCPTools {
 				.optionalBoolean("mute", "true/false - omit to leave unchanged")
 				.optionalBoolean("solo", "true/false - omit to leave unchanged")
 				.build(), true, new Handler(){
-				public Object call(Map<String, Object> args) {
+				public Object call(Map<String, Object> args) throws Exception {
 					int trackNumber = intArg(args, "track");
 					TGTrack track = trackByNumber(trackNumber);
 					boolean changed = false;
@@ -708,15 +751,15 @@ public class MCPTools {
 
 	private static void registerNoteEditing() {
 		TOOLS.add(new ToolDef("set_note_duration",
-			"Change the duration of every note in one voice of one beat (undoable). Duration syntax: 'n/d' with d in {1,2,4,8,16,32,64} plus up to two dots ('1/8.', '1/4..'), or word aliases whole/half/quarter/eighth/sixteenth/thirty-second/sixty-fourth with optional dots. Triplets are not supported yet.",
+			"Change the duration of every note in one voice of one beat (undoable). Duration syntax: 'n/d' with d in {1,2,4,8,16,32,64} plus up to two dots ('1/8.', '1/4..'), or word aliases whole/half/quarter/eighth/sixteenth/thirty-second/sixty-fourth with optional dots. Tuplets: append ' t:enters:times' (same spelling get_measure prints), e.g. '1/8 t:3:2' for triplet eighths; only the tuplet ratios TuxGuitar itself offers are accepted (3:2, 5:4, 6:4, 7:4, 9:8, 10:8, 11:8, 12:8, 13:8). Tuplet changes are applied even when the resulting measure no longer sums to its nominal length (a gap may remain until the next beat); normal durations follow the usual fit rules and can be rejected.",
 			new SchemaBuilder()
 				.integer("track", "track number")
 				.integer("measure", "measure number")
 				.integer("beat", "1-based beat index within the measure")
 				.optionalInteger("voice", "0-based voice index (default 0)")
-				.string("duration", "e.g. '1/8.' or 'half'")
+				.string("duration", "e.g. '1/8.', 'half' or '1/8 t:3:2'")
 				.build(), true, new Handler(){
-				public Object call(Map<String, Object> args) {
+				public Object call(Map<String, Object> args) throws Exception {
 					int trackNumber = intArg(args, "track");
 					int measureNumber = intArg(args, "measure");
 					int beatIndex = intArg(args, "beat");
@@ -733,10 +776,29 @@ public class MCPTools {
 						throw new IllegalArgumentException("voice " + voiceIndex + " does not exist on beat " + beatIndex + "; inspect with get_measure");
 					}
 					TGDuration duration = parseDuration(durationText);
-					processAction(TGSetDurationAction.NAME,
-						TGDocumentContextAttributes.ATTRIBUTE_BEAT, beat,
-						TGDocumentContextAttributes.ATTRIBUTE_DURATION, duration,
-						TGDocumentContextAttributes.ATTRIBUTE_VOICE, voice);
+					// Tuplets often leave gaps that no normal duration can fill, so the validated
+					// changeDuration path silently reverts them. The free-edition path applies the
+					// duration directly, which is what an explicit tuplet request wants. Only flip
+					// the mode when the measure is not already treated as free (raw flag false +
+					// valid measure), so the flag is restored exactly afterwards.
+					boolean tupletRequested = duration.getDivision() != null && !duration.getDivision().isEqual(TGDivisionType.NORMAL);
+					boolean applyViaFreeEdition = tupletRequested && !songManager().isFreeEditionMode(measure);
+					if(applyViaFreeEdition){
+						songManager().setFreeEditionMode(true);
+					}
+					try{
+						// The action's undo/update controllers read ATTRIBUTE_BEAT_RANGE; without it
+						// their pre-execution listener throws before the action body ever runs.
+						processActionSync(TGSetDurationAction.NAME,
+							TGDocumentContextAttributes.ATTRIBUTE_BEAT, beat,
+							TGDocumentContextAttributes.ATTRIBUTE_BEAT_RANGE, TGBeatRange.single(beat),
+							TGDocumentContextAttributes.ATTRIBUTE_DURATION, duration,
+							TGDocumentContextAttributes.ATTRIBUTE_VOICE, voice);
+					}finally{
+						if(applyViaFreeEdition){
+							songManager().setFreeEditionMode(false);
+						}
+					}
 					Map<String, Object> result = new LinkedHashMap<String, Object>();
 					result.put("ok", true);
 					result.put("track", trackNumber);
@@ -749,6 +811,281 @@ public class MCPTools {
 			}));
 	}
 
+	private static void registerNoteOperations() {
+		TOOLS.add(new ToolDef("set_note_velocity",
+			"Set the MIDI velocity (1-127) of ONE note, addressed by track/measure/beat/string (optional fret and voice to disambiguate chords and multi-voice beats). Undoable.",
+			new SchemaBuilder()
+				.integer("track", "track number")
+				.integer("measure", "measure number")
+				.integer("beat", "1-based beat index within the measure")
+				.integer("string", "string number carrying the note")
+				.optionalInteger("fret", "fret number, when several notes share the string")
+				.optionalInteger("voice", "0-based voice index to search (default: all voices)")
+				.integer("velocity", "new velocity, 1-127")
+				.build(), true, new Handler(){
+				public Object call(Map<String, Object> args) throws Exception {
+					int trackNumber = intArg(args, "track");
+					int measureNumber = intArg(args, "measure");
+					int beatIndex = intArg(args, "beat");
+					int stringNumber = intArg(args, "string");
+					Integer fretNumber = optIntArg(args, "fret");
+					Integer voiceIndex = optIntArg(args, "voice");
+					int velocity = intArg(args, "velocity");
+					checkRange("velocity", velocity, 1, 127);
+					TGNote note = findNote(trackNumber, measureNumber, beatIndex, voiceIndex, stringNumber, fretNumber);
+					processActionSync(TGChangeVelocityAction.NAME,
+						TGDocumentContextAttributes.ATTRIBUTE_NOTE_RANGE, TGNoteRange.single(note),
+						TGDocumentContextAttributes.ATTRIBUTE_VELOCITY, Integer.valueOf(velocity),
+						TGDocumentContextAttributes.ATTRIBUTE_BEAT, note.getVoice().getBeat());
+					Map<String, Object> result = new LinkedHashMap<String, Object>();
+					result.put("ok", true);
+					result.put("track", trackNumber);
+					result.put("measure", measureNumber);
+					result.put("beat", beatIndex);
+					result.put("string", stringNumber);
+					result.put("velocity", velocity);
+					return result;
+				}
+			}));
+
+		TOOLS.add(new ToolDef("delete_note",
+			"Delete ONE note (addressed by track/measure/beat/string, optional fret and voice). Following beats shift left to fill the gap (the usual delete-key behaviour). Undoable.",
+			new SchemaBuilder()
+				.integer("track", "track number")
+				.integer("measure", "measure number")
+				.integer("beat", "1-based beat index within the measure")
+				.integer("string", "string number carrying the note")
+				.optionalInteger("fret", "fret number, when several notes share the string")
+				.optionalInteger("voice", "0-based voice index to search (default: all voices)")
+				.build(), true, new Handler(){
+				public Object call(Map<String, Object> args) throws Exception {
+					int trackNumber = intArg(args, "track");
+					int measureNumber = intArg(args, "measure");
+					int beatIndex = intArg(args, "beat");
+					int stringNumber = intArg(args, "string");
+					Integer fretNumber = optIntArg(args, "fret");
+					Integer voiceIndex = optIntArg(args, "voice");
+					TGNote note = findNote(trackNumber, measureNumber, beatIndex, voiceIndex, stringNumber, fretNumber);
+					TGMeasure measure = note.getVoice().getBeat().getMeasure();
+					processActionSync(TGDeleteNoteAction.NAME,
+						TGDocumentContextAttributes.ATTRIBUTE_NOTE, note,
+						TGDocumentContextAttributes.ATTRIBUTE_MEASURE, measure,
+						TGDocumentContextAttributes.ATTRIBUTE_HEADER, measure.getHeader());
+					Map<String, Object> result = new LinkedHashMap<String, Object>();
+					result.put("ok", true);
+					result.put("track", trackNumber);
+					result.put("measure", measureNumber);
+					result.put("beat", beatIndex);
+					result.put("deletedString", stringNumber);
+					result.put("deletedFret", note.getValue());
+					return result;
+				}
+			}));
+
+		TOOLS.add(new ToolDef("insert_chord",
+			"Insert a chord (or any group of fretted strings) into one beat, replacing whatever notes that voice held - the same effect as inserting a chord diagram. 'frets' maps string number -> fret; strings omitted from the map or set to -1 end up without a note.",
+			new SchemaBuilder()
+				.integer("track", "track number")
+				.integer("measure", "measure number")
+				.integer("beat", "1-based beat index within the measure")
+				.object("frets", "JSON object mapping string number to fret, e.g. {\"1\": 0, \"3\": 2}; -1 marks a string without a note")
+				.optionalInteger("voice", "0-based voice index (default 0)")
+				.optionalInteger("velocity", "1-127 (default: the standard velocity)")
+				.build(), true, new Handler(){
+				public Object call(Map<String, Object> args) throws Exception {
+					int trackNumber = intArg(args, "track");
+					int measureNumber = intArg(args, "measure");
+					int beatIndex = intArg(args, "beat");
+					Object fretsRaw = args.get("frets");
+					if(!(fretsRaw instanceof Map)){
+						throw new IllegalArgumentException("argument 'frets' must be a JSON object mapping string number to fret");
+					}
+					Map<?, ?> frets = (Map<?, ?>)fretsRaw;
+					if(frets.isEmpty()){
+						throw new IllegalArgumentException("argument 'frets' is empty; map at least one string to a fret >= 0");
+					}
+					TGTrack track = trackByNumber(trackNumber);
+					TGMeasure measure = measureByNumber(track, measureNumber);
+					TGBeat beat = beatAt(measure, beatIndex);
+					Integer voiceIndex = optIntArg(args, "voice");
+					if(voiceIndex == null){
+						voiceIndex = 0;
+					}
+					TGVoice voice = beat.getVoice(voiceIndex.intValue());
+					if(voice == null){
+						throw new IllegalArgumentException("voice " + voiceIndex + " does not exist on beat " + beatIndex + "; inspect with get_measure");
+					}
+					int stringCount = track.stringCount();
+					TGChord chord = factory().newChord(stringCount);
+					int noteCount = 0;
+					for(Map.Entry<?, ?> entry : frets.entrySet()){
+						int stringNumber;
+						try{
+							stringNumber = Integer.parseInt(String.valueOf(entry.getKey()).trim());
+						}catch(NumberFormatException nfe){
+							throw new IllegalArgumentException("'frets' keys must be string numbers, got '" + entry.getKey() + "'");
+						}
+						if(!(entry.getValue() instanceof Number)){
+							throw new IllegalArgumentException("'frets' values must be integers, got '" + entry.getValue() + "' for string " + stringNumber);
+						}
+						int fret = ((Number)entry.getValue()).intValue();
+						if(stringNumber < 1 || stringNumber > stringCount){
+							throw new IllegalArgumentException("string " + stringNumber + " out of range 1.." + stringCount);
+						}
+						if(fret < -1 || fret > 99){
+							throw new IllegalArgumentException("fret " + fret + " for string " + stringNumber + " out of plausible range -1..99");
+						}
+						chord.addFretValue(stringNumber - 1, fret);
+						if(fret >= 0){
+							noteCount ++;
+						}
+					}
+					if(noteCount == 0){
+						throw new IllegalArgumentException("every fret in 'frets' is -1; the chord would contain no notes");
+					}
+					Integer velocity = optIntArg(args, "velocity");
+					if(velocity == null){
+						velocity = Integer.valueOf(TGVelocities.DEFAULT);
+					}else{
+						checkRange("velocity", velocity.intValue(), 1, 127);
+					}
+					processActionSync(TGInsertChordAction.NAME,
+						TGDocumentContextAttributes.ATTRIBUTE_TRACK, track,
+						TGDocumentContextAttributes.ATTRIBUTE_BEAT, beat,
+						TGDocumentContextAttributes.ATTRIBUTE_VOICE, voice,
+						TGDocumentContextAttributes.ATTRIBUTE_CHORD, chord,
+						TGDocumentContextAttributes.ATTRIBUTE_VELOCITY, velocity,
+						TGDocumentContextAttributes.ATTRIBUTE_MEASURE, measure);
+					Map<String, Object> result = new LinkedHashMap<String, Object>();
+					result.put("ok", true);
+					result.put("track", trackNumber);
+					result.put("measure", measureNumber);
+					result.put("beat", beatIndex);
+					result.put("notes", noteCount);
+					return result;
+				}
+			}));
+		TOOLS.add(new ToolDef("set_note_effect",
+			"Set ONE effect on a single note to an exact value (undoable, deterministic - not a GUI toggle). Note addressed by track/measure/beat/string with optional fret/voice, same rules as set_note_velocity. Boolean effects pass value true/false: palm_mute, staccato, let_ring, ghost_note, hammer, slide, vibrato, tapping, slapping, popping, fade_in, accentuated, heavy_accentuated, dead_note. Effect 'harmonic' takes a string value: none, natural, artificial, tapped, pinch or semi.",
+			new SchemaBuilder()
+				.integer("track", "track number")
+				.integer("measure", "measure number")
+				.integer("beat", "1-based beat index within the measure")
+				.integer("string", "string number carrying the note")
+				.optionalInteger("fret", "fret number, when several notes share the string")
+				.optionalInteger("voice", "0-based voice index to search (default: all voices)")
+				.string("effect", "one of: palm_mute, staccato, let_ring, ghost_note, hammer, slide, vibrato, tapping, slapping, popping, fade_in, accentuated, heavy_accentuated, dead_note, harmonic")
+				.string("value", "true/false for boolean effects; none/natural/artificial/tapped/pinch/semi for harmonic")
+				.build(), true, new Handler(){
+				public Object call(Map<String, Object> args) throws Exception {
+					int trackNumber = intArg(args, "track");
+					int measureNumber = intArg(args, "measure");
+					int beatIndex = intArg(args, "beat");
+					int stringNumber = intArg(args, "string");
+					Integer fretNumber = optIntArg(args, "fret");
+					Integer voiceIndex = optIntArg(args, "voice");
+					String effect = strArg(args, "effect").trim().toLowerCase();
+					Object rawValue = args.get("value");
+					if(rawValue == null){
+						throw new IllegalArgumentException("argument 'value' is required");
+					}
+					TGNote note = findNote(trackNumber, measureNumber, beatIndex, voiceIndex, stringNumber, fretNumber);
+					Object actionValue;
+					if("harmonic".equals(effect)){
+						String name = strArg(args, "value").trim().toLowerCase();
+						Integer type;
+						if("none".equals(name)){
+							type = Integer.valueOf(0);
+						}else if("natural".equals(name)){
+							type = Integer.valueOf(TGEffectHarmonic.TYPE_NATURAL);
+						}else if("artificial".equals(name)){
+							type = Integer.valueOf(TGEffectHarmonic.TYPE_ARTIFICIAL);
+						}else if("tapped".equals(name)){
+							type = Integer.valueOf(TGEffectHarmonic.TYPE_TAPPED);
+						}else if("pinch".equals(name)){
+							type = Integer.valueOf(TGEffectHarmonic.TYPE_PINCH);
+						}else if("semi".equals(name)){
+							type = Integer.valueOf(TGEffectHarmonic.TYPE_SEMI);
+						}else{
+							throw new IllegalArgumentException("harmonic value must be none/natural/artificial/tapped/pinch/semi, got '" + name + "'");
+						}
+						actionValue = type;
+					}else if(BOOLEAN_EFFECTS.contains(effect)){
+						if(!(rawValue instanceof Boolean)){
+							throw new IllegalArgumentException("effect '" + effect + "' expects a boolean value, got " + rawValue);
+						}
+						actionValue = rawValue;
+					}else{
+						throw new IllegalArgumentException("unknown effect '" + effect + "'; supported: " + booleanEffectList() + ", harmonic");
+					}
+					TGMCPEffectAction.install(context);
+					processActionSync(TGMCPEffectAction.NAME,
+						TGDocumentContextAttributes.ATTRIBUTE_NOTE, note,
+						TGMCPEffectAction.ATTRIBUTE_EFFECT_KIND, effect,
+						TGMCPEffectAction.ATTRIBUTE_EFFECT_VALUE, actionValue);
+					Map<String, Object> result = new LinkedHashMap<String, Object>();
+					result.put("ok", true);
+					result.put("track", trackNumber);
+					result.put("measure", measureNumber);
+					result.put("beat", beatIndex);
+					result.put("string", stringNumber);
+					result.put("effect", effect);
+					result.put("value", rawValue);
+					return result;
+				}
+			}));
+	}
+
+	private static final List<String> BOOLEAN_EFFECTS = Arrays.asList(
+		"palm_mute", "staccato", "let_ring", "ghost_note", "hammer", "slide", "vibrato",
+		"tapping", "slapping", "popping", "fade_in", "accentuated", "heavy_accentuated", "dead_note");
+
+	private static String booleanEffectList() {
+		StringBuilder sb = new StringBuilder();
+		for(String name : BOOLEAN_EFFECTS){
+			if(sb.length() > 0){
+				sb.append(", ");
+			}
+			sb.append(name);
+		}
+		return sb.toString();
+	}
+
+	/** Resolves exactly one note inside a beat; ambiguity (chords, voices) is an error, never a guess. */
+	private static TGNote findNote(int trackNumber, int measureNumber, int beatIndex,
+			Integer voiceIndex, int stringNumber, Integer fretNumber) {
+		TGTrack track = trackByNumber(trackNumber);
+		TGMeasure measure = measureByNumber(track, measureNumber);
+		TGBeat beat = beatAt(measure, beatIndex);
+		int voiceLimit = voiceIndex != null ? voiceIndex.intValue() + 1 : TGBeat.MAX_VOICES;
+		List<TGNote> matches = new ArrayList<TGNote>();
+		for(int v = 0 ; v < voiceLimit ; v ++ ){
+			TGVoice voice = beat.getVoice(v);
+			if(voice == null){
+				continue;
+			}
+			for(int n = 0 ; n < voice.countNotes() ; n ++ ){
+				TGNote note = voice.getNote(n);
+				if(note.getString() != stringNumber){
+					continue;
+				}
+				if(fretNumber != null && note.getValue() != fretNumber.intValue()){
+					continue;
+				}
+				matches.add(note);
+			}
+		}
+		if(matches.isEmpty()){
+			throw new IllegalArgumentException("no note on string " + stringNumber + " in beat " + beatIndex
+				+ " of measure " + measureNumber + " (track " + trackNumber + "); inspect with get_measure");
+		}
+		if(matches.size() > 1){
+			throw new IllegalArgumentException(matches.size() + " notes match string " + stringNumber
+				+ " in that beat; narrow the target down with 'fret' and/or 'voice'");
+		}
+		return matches.get(0);
+	}
+
 	private static void registerLyrics() {
 		TOOLS.add(new ToolDef("set_lyric_syllable",
 			"Replace the syllable at a 0-based index in a track's lyric token list (indices map to non-rest beats, see get_lyrics). Undoable. The syllable must be a single token: no spaces or newlines; a lone '-' marks melisma continuation.",
@@ -757,7 +1094,7 @@ public class MCPTools {
 				.integer("index", "0-based syllable index")
 				.string("syllable", "replacement token, no whitespace")
 				.build(), true, new Handler(){
-				public Object call(Map<String, Object> args) {
+				public Object call(Map<String, Object> args) throws Exception {
 					return modifyLyrics("set", args);
 				}
 			}));
@@ -769,7 +1106,7 @@ public class MCPTools {
 				.integer("index", "0-based insertion index (0..count)")
 				.string("syllable", "token to insert, no whitespace")
 				.build(), true, new Handler(){
-				public Object call(Map<String, Object> args) {
+				public Object call(Map<String, Object> args) throws Exception {
 					return modifyLyrics("insert", args);
 				}
 			}));
@@ -780,10 +1117,315 @@ public class MCPTools {
 				.integer("track", "track number")
 				.integer("index", "0-based syllable index")
 				.build(), true, new Handler(){
-				public Object call(Map<String, Object> args) {
+				public Object call(Map<String, Object> args) throws Exception {
 					return modifyLyrics("remove", args);
 				}
 			}));
+	}
+
+	// ---------------------------------------------------------------- composition & markers
+
+	private static void registerComposition() {
+		TOOLS.add(new ToolDef("list_tempo_changes",
+			"All tempo changes in the song: measure number and quarter-note BPM (plus raw value/base/dotted when a non-quarter base is used). Read-only.",
+			new SchemaBuilder().build(), true, new Handler(){
+				public Object call(Map<String, Object> args) throws Exception {
+					List<Object> tempos = new ArrayList<Object>();
+					Iterator<TGMeasureHeader> headers = song().getMeasureHeaders();
+					while(headers.hasNext()){
+						TGMeasureHeader header = headers.next();
+						TGTempo tempo = header.getTempo();
+						if(tempo == null){
+							continue;
+						}
+						Map<String, Object> entry = new LinkedHashMap<String, Object>();
+						entry.put("measure", header.getNumber());
+						entry.put("bpm", tempo.getQuarterValue());
+						if(tempo.getBase() != TGDuration.QUARTER || tempo.isDotted()){
+							entry.put("rawValue", tempo.getRawValue());
+							entry.put("base", tempo.getBase());
+							entry.put("dotted", tempo.isDotted());
+						}
+						tempos.add(entry);
+					}
+					return tempos;
+				}
+			}));
+
+		TOOLS.add(new ToolDef("set_tempo",
+			"Set the tempo starting at a measure (undoable). 'bpm' is quarters per minute; optionally give the metronome base as a word alias (whole/half/quarter/eighth/sixteenth/thirty-second/sixty-fourth, default quarter) plus dotted=true for a dotted base. Applies from that measure onward, like the GUI tempo dialog.",
+			new SchemaBuilder()
+				.integer("measure", "measure number the tempo starts at")
+				.integer("bpm", "quarters per minute, e.g. 120")
+				.optionalString("base", "metronome note value word alias (default 'quarter')")
+				.optionalBoolean("dotted", "true when the base note is dotted (default false)")
+				.build(), true, new Handler(){
+				public Object call(Map<String, Object> args) throws Exception {
+					int measureNumber = intArg(args, "measure");
+					int bpm = intArg(args, "bpm");
+					checkRange("bpm", bpm, 1, 999);
+					String baseWord = args.containsKey("base") ? strArg(args, "base") : "quarter";
+					int base = durationBaseValue(baseWord);
+					boolean dotted = args.containsKey("dotted") && boolArg(args, "dotted");
+					TGMeasureHeader header = headerByNumber(song(), measureNumber);
+					if(header == null){
+						throw new IllegalArgumentException("the song has no measure numbered " + measureNumber);
+					}
+					TGTempo tempo = factory().newTempo();
+					tempo.setValueBase(bpm, base, dotted);
+					processActionSync(TGChangeTempoAction.NAME,
+						TGDocumentContextAttributes.ATTRIBUTE_HEADER, header,
+						TGDocumentContextAttributes.ATTRIBUTE_TEMPO, tempo);
+					Map<String, Object> result = new LinkedHashMap<String, Object>();
+					result.put("ok", true);
+					result.put("measure", measureNumber);
+					result.put("bpm", tempo.getQuarterValue());
+					return result;
+				}
+			}));
+
+		TOOLS.add(new ToolDef("list_markers",
+			"All rehearsal/folder markers in the song: measure number, title and colour (#rrggbb). Read-only.",
+			new SchemaBuilder().build(), true, new Handler(){
+				public Object call(Map<String, Object> args) throws Exception {
+					List<Object> markers = new ArrayList<Object>();
+					for(TGMarker marker : songManager().getMarkers(song())){
+						markers.add(markerDump(marker));
+					}
+					return markers;
+				}
+			}));
+
+		TOOLS.add(new ToolDef("set_marker",
+			"Create or update the marker at a measure (undoable). 'title' is the displayed text; 'color' optional #rrggbb hex (existing colour kept when omitted on update, red on create).",
+			new SchemaBuilder()
+				.integer("measure", "measure number the marker sits on")
+				.string("title", "marker text, may contain spaces")
+				.optionalString("color", "hex colour like '#ff0000'")
+				.build(), true, new Handler(){
+				public Object call(Map<String, Object> args) throws Exception {
+					int measureNumber = intArg(args, "measure");
+					String title = strArg(args, "title");
+					TGSong song = song();
+					TGMeasureHeader header = headerByNumber(song, measureNumber);
+					if(header == null){
+						throw new IllegalArgumentException("the song has no measure numbered " + measureNumber);
+					}
+					TGMarker marker = factory().newMarker();
+					marker.setMeasure(measureNumber);
+					marker.setTitle(title);
+					TGMarker existing = header.hasMarker() ? header.getMarker() : null;
+					if(args.containsKey("color")){
+						TGColor color = parseColor(strArg(args, "color"));
+						marker.getColor().copyFrom(color);
+					}else if(existing != null){
+						marker.getColor().copyFrom(existing.getColor());
+					}
+					processActionSync(TGUpdateMarkerAction.NAME,
+						TGDocumentContextAttributes.ATTRIBUTE_SONG, song,
+						TGDocumentContextAttributes.ATTRIBUTE_MARKER, marker);
+					Map<String, Object> result = new LinkedHashMap<String, Object>();
+					result.put("ok", true);
+					result.put("marker", markerDump(marker));
+					return result;
+				}
+			}));
+
+		TOOLS.add(new ToolDef("remove_marker",
+			"Remove the marker at a measure (undoable). Fails when the measure carries no marker.",
+			new SchemaBuilder()
+				.integer("measure", "measure number whose marker should be removed")
+				.build(), true, new Handler(){
+				public Object call(Map<String, Object> args) throws Exception {
+					int measureNumber = intArg(args, "measure");
+					TGSong song = song();
+					TGMarker existing = songManager().getMarker(song, measureNumber);
+					if(existing == null){
+						throw new IllegalArgumentException("measure " + measureNumber + " has no marker; list them with list_markers");
+					}
+					TGMarker marker = factory().newMarker();
+					marker.setMeasure(measureNumber);
+					processActionSync(TGRemoveMarkerAction.NAME,
+						TGDocumentContextAttributes.ATTRIBUTE_SONG, song,
+						TGDocumentContextAttributes.ATTRIBUTE_MARKER, marker);
+					Map<String, Object> result = new LinkedHashMap<String, Object>();
+					result.put("ok", true);
+					result.put("removedMeasure", measureNumber);
+					return result;
+				}
+			}));
+	}
+
+	private static Map<String, Object> markerDump(TGMarker marker) {
+		Map<String, Object> out = new LinkedHashMap<String, Object>();
+		out.put("measure", marker.getMeasure());
+		out.put("title", marker.getTitle());
+		TGColor color = marker.getColor();
+		if(color != null){
+			out.put("color", String.format("#%02x%02x%02x", color.getR(), color.getG(), color.getB()));
+		}
+		return out;
+	}
+
+	private static TGMeasureHeader headerByNumber(TGSong song, int number) {
+		Iterator<TGMeasureHeader> headers = song.getMeasureHeaders();
+		while(headers.hasNext()){
+			TGMeasureHeader header = headers.next();
+			if(header.getNumber() == number){
+				return header;
+			}
+		}
+		return null;
+	}
+
+	private static int durationBaseValue(String word) {
+		Map<String, Integer> bases = new LinkedHashMap<String, Integer>();
+		bases.put("whole", Integer.valueOf(TGDuration.WHOLE));
+		bases.put("half", Integer.valueOf(TGDuration.HALF));
+		bases.put("quarter", Integer.valueOf(TGDuration.QUARTER));
+		bases.put("eighth", Integer.valueOf(TGDuration.EIGHTH));
+		bases.put("sixteenth", Integer.valueOf(TGDuration.SIXTEENTH));
+		bases.put("thirty-second", Integer.valueOf(TGDuration.THIRTY_SECOND));
+		bases.put("sixty-fourth", Integer.valueOf(TGDuration.SIXTY_FOURTH));
+		Integer base = bases.get(word.trim().toLowerCase());
+		if(base == null){
+			throw new IllegalArgumentException("unknown base '" + word + "'; use whole/half/quarter/eighth/sixteenth/thirty-second/sixty-fourth");
+		}
+		return base.intValue();
+	}
+
+	private static TGColor parseColor(String text) {
+		String value = text.trim();
+		if(value.startsWith("#")){
+			value = value.substring(1);
+		}
+		if(value.length() != 6){
+			throw new IllegalArgumentException("colour must be six hex digits like '#ff0000', got '" + text + "'");
+		}
+		try{
+			TGColor color = factory().newColor();
+			color.setR(Integer.parseInt(value.substring(0, 2), 16));
+			color.setG(Integer.parseInt(value.substring(2, 4), 16));
+			color.setB(Integer.parseInt(value.substring(4, 6), 16));
+			return color;
+		}catch(NumberFormatException nfe){
+			throw new IllegalArgumentException("colour '" + text + "' is not valid hex");
+		}
+	}
+
+	// ---------------------------------------------------------------- files
+
+	private static void registerFiles() {
+		TOOLS.add(new ToolDef("save_song",
+			"Write the open song to disk through the normal save action (undo-safe, document bookkeeping updated). Without 'path' saves to the file the song is already bound to; with 'path' performs save-as - the extension picks the format (.tg native, .mid, .musicxml, ... see list_file_formats). refuses to overwrite an existing foreign file silently: passing overwrite=false on an existing path errors instead.",
+			new SchemaBuilder()
+				.optionalString("path", "absolute target path incl. extension (omit to save to the current file)")
+				.optionalBoolean("overwrite", "allow overwriting an existing file (default true)")
+				.build(), true, new Handler(){
+				public Object call(Map<String, Object> args) throws Exception {
+					String path = args.containsKey("path") ? strArg(args, "path") : null;
+					boolean overwrite = !args.containsKey("overwrite") || boolArg(args, "overwrite");
+					if(path == null){
+						path = currentDocumentFilePath();
+						if(path == null){
+							throw new IllegalStateException("the song has never been saved; pass an absolute 'path'");
+						}
+					}else{
+						path = expandUserPath(path);
+						File file = new File(path);
+						if(file.exists() && !overwrite){
+							throw new IllegalArgumentException("refusing to overwrite existing file " + path + "; pass overwrite=true to confirm");
+						}
+					}
+					processActionSync(TGWriteFileAction.NAME,
+						TGWriteFileAction.ATTRIBUTE_FILE_NAME, path);
+					Map<String, Object> result = new LinkedHashMap<String, Object>();
+					result.put("ok", true);
+					result.put("path", path);
+					result.put("format", formatCodeOf(path));
+					return result;
+				}
+			}));
+
+		TOOLS.add(new ToolDef("open_song",
+			"Open a song file in a new editor tab (the same flow as File > Open, minus the chooser): local paths only. The new song becomes the focused document, so subsequent tools act on it. Existing unsaved tabs are left untouched.",
+			new SchemaBuilder()
+				.string("path", "absolute path to a readable song file (.tg, .gp5, .mid, ...)")
+				.build(), true, new Handler(){
+				public Object call(Map<String, Object> args) throws Exception {
+					String path = expandUserPath(strArg(args, "path"));
+					File file = new File(path);
+					if(!file.isFile() || !file.canRead()){
+						throw new IllegalArgumentException("not a readable file: " + path);
+					}
+					URL url;
+					try{
+						url = file.toURI().toURL();
+					}catch(Exception wrapped){
+						throw new IllegalArgumentException("cannot build a file URL for " + path + ": " + rootMessage(wrapped));
+					}
+					processActionSync(TGReadURLAction.NAME,
+						TGReadURLAction.ATTRIBUTE_URL, url);
+					Map<String, Object> result = new LinkedHashMap<String, Object>();
+					result.put("ok", true);
+					result.put("path", path);
+					result.put("song", song().getName());
+					result.put("note", "the opened song is now the focused document");
+					return result;
+				}
+			}));
+
+		TOOLS.add(new ToolDef("list_file_formats",
+			"File formats this TuxGuitar build can read and write (name, MIME type, extensions), useful before save_song/open_song/export. Read-only.",
+			new SchemaBuilder().build(), true, new Handler(){
+				public Object call(Map<String, Object> args) throws Exception {
+					Map<String, Object> result = new LinkedHashMap<String, Object>();
+					result.put("read", formatSummaries(TGFileFormatManager.getInstance(context).findReadFileFormats(true)));
+					result.put("write", formatSummaries(TGFileFormatManager.getInstance(context).findWriteFileFormats(true)));
+					return result;
+				}
+			}));
+	}
+
+	private static List<Object> formatSummaries(List<TGFileFormat> formats) {
+		List<Object> summaries = new ArrayList<Object>();
+		for(TGFileFormat format : formats){
+			Map<String, Object> summary = new LinkedHashMap<String, Object>();
+			summary.put("name", format.getName());
+			summary.put("mimeType", format.getMimeType());
+			summary.put("extensions", Arrays.asList(format.getSupportedFormats()));
+			summaries.add(summary);
+		}
+		return summaries;
+	}
+
+	private static String formatCodeOf(String path) {
+		return TGFileFormatUtils.getFileFormatCode(path);
+	}
+
+	private static String expandUserPath(String path) {
+		String value = path.trim();
+		if(value.startsWith("~")){
+			String home = System.getProperty("user.home");
+			value = home + (value.length() > 1 ? value.substring(1) : "");
+		}
+		if(!new File(value).isAbsolute()){
+			throw new IllegalArgumentException("path must be absolute (or start with ~): '" + path + "'");
+		}
+		return value;
+	}
+
+	/** The file the focused document is bound to, or null when it was never saved / is remote. */
+	private static String currentDocumentFilePath() {
+		TGDocument document = TGDocumentListManager.getInstance(context).findCurrentDocument();
+		if(document == null){
+			return null;
+		}
+		URI uri = document.getUri();
+		if(uri == null || uri.isOpaque() || !TGFileUtils.isLocalFile(uri)){
+			return null;
+		}
+		return new File(uri).getAbsolutePath();
 	}
 
 	// ---------------------------------------------------------------- musicxml
@@ -830,9 +1472,14 @@ public class MCPTools {
 			"Replace the note content of existing measures with a MusicXML document (usually one previously returned by "
 				+ "export_measures_musicxml). Every <measure number=N> whose N exists on the track is replaced wholesale; "
 				+ "the whole operation is a single undoable step. Imported: notes, rests, durations (type/dots/triplets), "
-				+ "chords, ties, fret/string positions, velocities; pitches without fret data are mapped onto the track's "
-				+ "tunings. NOT imported (kept as-is): lyrics, tempo, markers, repeats, key/time/clef state, articulations "
-				+ "and other effects. Only voice 1 per measure is supported.",
+				+ "chords, ties, fret/string positions, velocities, pitches without fret data mapped onto the track's "
+				+ "tunings, and note effects - articulations (staccato/accent/strong-accent), hammer-ons, taps, "
+				+ "harmonics (natural/artificial) and bends (point values; per-point timing is approximated by even "
+				+ "spacing). Lyrics: when the document carries <lyric> elements they realign the track's positional "
+				+ "syllable line (result field 'lyrics': imported/realigned/unchanged/skipped with reasons in warnings); "
+				+ "without lyrics in the document the existing line is kept. NOT imported (kept as-is): tempo, markers, "
+				+ "repeats, key/time/clef state, pick strokes, graces, trills and tremolo effects. "
+				+ "Up to 2 voices per beat are imported as a layered measure.",
 			new SchemaBuilder()
 				.integer("track", "track number")
 				.string("musicxml", "full MusicXML document text with exactly one part")
@@ -847,6 +1494,8 @@ public class MCPTools {
 						measureByNumber(track, parsedMeasure.number);
 					}
 					List<String> warnings = tieBoundaryWarnings(track, parsed);
+					// planned against the PRE-replacement layout; committed only if replacement succeeds
+					LyricPlan lyricPlan = planLyricRealignment(track, parsed, warnings);
 					final List<String> errors = new ArrayList<String>();
 					TGMCPReplaceMeasuresAction.install(context);
 					TGActionProcessor processor = new TGActionProcessor(context, TGMCPReplaceMeasuresAction.NAME);
@@ -874,15 +1523,193 @@ public class MCPTools {
 					for(MusicXmlImporter.ParsedMeasure parsedMeasure : parsed){
 						numbers.add(Integer.valueOf(parsedMeasure.number));
 					}
+					if(lyricPlan.updated != null){
+						// separate undo step (TGSetTrackLyricsAction has its own controller), so a
+						// full revert of a lyric-changing replacement takes two Ctrl+Z presses
+						processAction(TGSetTrackLyricsAction.NAME,
+							TGDocumentContextAttributes.ATTRIBUTE_TRACK, track,
+							TGDocumentContextAttributes.ATTRIBUTE_LYRIC, lyricPlan.updated);
+					}
 					Map<String, Object> result = new LinkedHashMap<String, Object>();
 					result.put("ok", true);
 					result.put("track", trackNumber);
 					result.put("replacedMeasures", numbers);
 					result.put("warnings", warnings);
-					result.put("note", "lyrics, tempo, markers and effects were not part of the import; existing track lyrics keep their alignment");
+					result.put("lyrics", lyricPlan.status);
+					result.put("note", "tempo and markers were not part of the import; 'lyrics' reports realignment status - imported effects cover articulations, hammer-ons, taps, harmonics and bends");
 					return result;
 				}
 			}));
+	}
+
+	/** Outcome of lyric realignment planning; computed against the pre-replacement layout. */
+	private static class LyricPlan {
+		// null = nothing to commit
+		TGLyric updated;
+		String status = "skipped";
+	}
+
+	/**
+	 * Plans how a replacement's <lyric> content maps onto the track's positional TGLyric
+	 * (token n = n-th non-rest beat from the 'from' measure). Rules, all checked BEFORE any
+	 * mutation so a rejected plan leaves lyrics untouched:
+	 * - document without lyrics: no-op ("not-in-document")
+	 * - track without lyrics: fresh line starting at the first replaced measure ("imported")
+	 * - otherwise the replaced measures must be contiguous and start at/after 'from'; the
+	 *   old tokens before the range are kept, the range's tokens are replaced by one imported
+	 *   token per non-rest beat, and everything after the range shifts as a block ("realigned")
+	 * - every non-rest beat inside the range needs lyric text free of whitespace, else the
+	 *   positional model cannot represent partial alignment and we bail out with a warning
+	 * Melisma: syllabic begin/middle re-appends the "-" suffix TGLyric uses for continuation.
+	 */
+	private static LyricPlan planLyricRealignment(TGTrack track, List<MusicXmlImporter.ParsedMeasure> parsed, List<String> warnings) {
+		LyricPlan plan = new LyricPlan();
+		boolean docHasLyrics = false;
+		for(MusicXmlImporter.ParsedMeasure parsedMeasure : parsed){
+			for(MusicXmlImporter.ParsedBeat parsedBeat : parsedMeasure.beats){
+				if(parsedBeat.lyricText != null){
+					docHasLyrics = true;
+					break;
+				}
+			}
+			if(docHasLyrics){
+				break;
+			}
+		}
+		if(!docHasLyrics){
+			plan.status = "not-in-document";
+			return plan;
+		}
+		List<Integer> numbers = new ArrayList<Integer>();
+		for(MusicXmlImporter.ParsedMeasure parsedMeasure : parsed){
+			numbers.add(Integer.valueOf(parsedMeasure.number));
+		}
+		Collections.sort(numbers);
+		int from0 = numbers.get(0).intValue();
+		for(int i = 1 ; i < numbers.size() ; i ++ ){
+			if(numbers.get(i).intValue() != numbers.get(i - 1).intValue() + 1){
+				warnings.add("replaced measures are not contiguous; lyric syllables may drift onto other beats - inspect with get_lyrics and fix with the lyric tools");
+				return plan;
+			}
+		}
+		int last = numbers.get(numbers.size() - 1).intValue();
+		List<String> middle = new ArrayList<String>();
+		for(int number = from0 ; number <= last ; number ++ ){
+			MusicXmlImporter.ParsedMeasure parsedMeasure = parsedMeasureByNumber(parsed, number);
+			for(MusicXmlImporter.ParsedBeat parsedBeat : parsedMeasure.beats){
+				boolean nonRest = false;
+				for(MusicXmlImporter.ParsedVoice parsedVoice : parsedBeat.voices.values()){
+					if(!parsedVoice.rest && !parsedVoice.slots.isEmpty()){
+						nonRest = true;
+						break;
+					}
+				}
+				if(!nonRest){
+					continue;
+				}
+				String text = parsedBeat.lyricText;
+				if(text == null){
+					warnings.add("measure " + number + ": non-rest beat at tick " + parsedBeat.startTicks + " carries no <lyric> text; TuxGuitar's positional lyric model cannot keep partial alignment - lyrics left untouched, inspect with get_lyrics");
+					return plan;
+				}
+				if(!text.equals(text.trim()) || text.indexOf(' ') >= 0 || text.indexOf('\n') >= 0
+					|| text.indexOf('\r') >= 0 || text.indexOf('\t') >= 0){
+					warnings.add("measure " + number + ": lyric '" + text + "' contains whitespace which space-separated TGLyric tokens cannot represent - lyrics left untouched");
+					return plan;
+				}
+				middle.add(("begin".equals(parsedBeat.lyricSyllabic) || "middle".equals(parsedBeat.lyricSyllabic)) ? text + "-" : text);
+			}
+		}
+		TGLyric lyrics = track.getLyrics();
+		if(lyrics == null || lyrics.isEmpty()){
+			TGLyric fresh = factory().newLyric();
+			fresh.setFrom(from0);
+			fresh.setLyrics(joinTokens(middle));
+			plan.updated = fresh;
+			plan.status = "imported";
+			return plan;
+		}
+		int from = lyrics.getFrom();
+		if(from0 < from){
+			warnings.add("the lyric line starts at measure " + from + " but the replaced range starts at " + from0
+				+ "; realigning would be ambiguous - lyrics left untouched");
+			return plan;
+		}
+		String[] oldTokens = lyrics.getLyricBeats();
+		// pre-replacement non-rest beat counts: everything before the range stays put, the
+		// range's old tokens are dropped wholesale, the tail keeps its relative order
+		int prefix = 0;
+		int rangeOld = 0;
+		Iterator<TGMeasure> measures = track.getMeasures();
+		while(measures.hasNext()){
+			TGMeasure measure = measures.next();
+			TGMeasureHeader header = measure.getHeader();
+			if(header == null){
+				continue;
+			}
+			int number = header.getNumber();
+			if(number < from || number > last){
+				continue;
+			}
+			int count = 0;
+			List<TGBeat> beats = measure.getBeats();
+			if(beats != null){
+				for(TGBeat beat : beats){
+					if(!beat.isRestBeat()){
+						count ++;
+					}
+				}
+			}
+			if(number < from0){
+				prefix += count;
+			}else{
+				rangeOld += count;
+			}
+		}
+		int suffixStart = Math.min(prefix + rangeOld, oldTokens.length);
+		List<String> combined = new ArrayList<String>();
+		for(int i = 0 ; i < prefix && i < oldTokens.length ; i ++ ){
+			combined.add(oldTokens[i]);
+		}
+		combined.addAll(middle);
+		for(int i = suffixStart ; i < oldTokens.length ; i ++ ){
+			combined.add(oldTokens[i]);
+		}
+		boolean unchanged = combined.size() == oldTokens.length;
+		for(int i = 0 ; unchanged && i < oldTokens.length ; i ++ ){
+			unchanged = oldTokens[i].equals(combined.get(i));
+		}
+		if(unchanged){
+			plan.status = "unchanged";
+			return plan;
+		}
+		TGLyric updated = factory().newLyric();
+		updated.setFrom(from);
+		updated.setLyrics(joinTokens(combined));
+		plan.updated = updated;
+		plan.status = "realigned";
+		return plan;
+	}
+
+	private static MusicXmlImporter.ParsedMeasure parsedMeasureByNumber(List<MusicXmlImporter.ParsedMeasure> parsed, int number) {
+		for(MusicXmlImporter.ParsedMeasure parsedMeasure : parsed){
+			if(parsedMeasure.number == number){
+				return parsedMeasure;
+			}
+		}
+		// unreachable: fail-fast check already verified every parsed measure exists on the track
+		throw new IllegalStateException("parsed measure " + number + " vanished");
+	}
+
+	private static String joinTokens(List<String> tokens) {
+		StringBuilder sb = new StringBuilder();
+		for(String token : tokens){
+			if(sb.length() > 0){
+				sb.append(' ');
+			}
+			sb.append(token);
+		}
+		return sb.toString();
 	}
 
 	/** Notes tied across the edge of the replaced range keep their flag but the neighbouring measure was not touched. */
@@ -1233,11 +2060,17 @@ public class MCPTools {
 	}
 
 	private static long beatTicks(TGBeat beat) {
+		// longest voice wins: layered beats may hold different note values per voice
 		TGDuration duration = null;
-		for(int v = 0 ; v < TGBeat.MAX_VOICES && duration == null ; v ++ ){
+		long longest = 0;
+		for(int v = 0 ; v < TGBeat.MAX_VOICES ; v ++ ){
 			TGVoice voice = beat.getVoice(v);
 			if(voice != null && voice.countNotes() > 0){
-				duration = voice.getDuration();
+				long ticks = voice.getDuration().getTime();
+				if(ticks > longest){
+					longest = ticks;
+					duration = voice.getDuration();
+				}
 			}
 		}
 		if(duration == null){
@@ -1292,6 +2125,26 @@ public class MCPTools {
 
 	private static TGDuration parseDuration(String text) {
 		String normalized = text.trim().toLowerCase();
+		int tupleEnters = 0;
+		int tupleTimes = 0;
+		int tupleAt = normalized.lastIndexOf("t:");
+		if(tupleAt >= 0){
+			String tupleText = normalized.substring(tupleAt + 2).trim();
+			normalized = normalized.substring(0, tupleAt).trim();
+			String[] pair = tupleText.split(":");
+			if(pair.length != 2){
+				throw new IllegalArgumentException("unsupported tuplet '" + text + "': expected the form 't:enters:times', e.g. '1/8 t:3:2'");
+			}
+			try{
+				tupleEnters = Integer.parseInt(pair[0].trim());
+				tupleTimes = Integer.parseInt(pair[1].trim());
+			}catch(NumberFormatException nfe){
+				throw new IllegalArgumentException("unsupported tuplet '" + text + "': enters/times must be integers");
+			}
+			if(!isSupportedTuplet(tupleEnters, tupleTimes)){
+				throw new IllegalArgumentException("tuplet " + tupleEnters + ":" + tupleTimes + " is not a ratio TuxGuitar supports; supported: " + supportedTuplets());
+			}
+		}
 		int dots = 0;
 		while(dots < 2 && normalized.endsWith(".")){
 			dots ++;
@@ -1334,7 +2187,34 @@ public class MCPTools {
 		duration.setValue(denominator);
 		duration.setDotted(dots >= 1);
 		duration.setDoubleDotted(dots >= 2);
+		if(tupleEnters > 0){
+			duration.getDivision().setEnters(tupleEnters);
+			duration.getDivision().setTimes(tupleTimes);
+		}
 		return duration;
+	}
+
+	/** Only the ratios TuxGuitar's own division-type menu offers, so saved files stay GUI-editable. */
+	private static boolean isSupportedTuplet(int enters, int times) {
+		for(TGDivisionType division : TGDivisionType.DIVISION_TYPES){
+			if(division.getEnters() == enters && division.getTimes() == times && !division.isEqual(TGDivisionType.NORMAL)){
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static String supportedTuplets() {
+		StringBuilder sb = new StringBuilder();
+		for(TGDivisionType division : TGDivisionType.DIVISION_TYPES){
+			if(!division.isEqual(TGDivisionType.NORMAL)){
+				if(sb.length() > 0){
+					sb.append(", ");
+				}
+				sb.append(division.getEnters()).append(':').append(division.getTimes());
+			}
+		}
+		return sb.toString();
 	}
 
 	// ---------------------------------------------------------------- schema builder
@@ -1358,6 +2238,10 @@ public class MCPTools {
 
 		SchemaBuilder optionalString(String name, String description) {
 			return add(name, "string", description, false);
+		}
+
+		SchemaBuilder object(String name, String description) {
+			return add(name, "object", description, true);
 		}
 
 		SchemaBuilder optionalBoolean(String name, String description) {

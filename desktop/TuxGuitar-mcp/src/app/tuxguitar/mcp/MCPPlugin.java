@@ -25,7 +25,9 @@ public class MCPPlugin extends TGToolItemPlugin {
 	}
 
 	protected String getItemName() throws TGPluginException {
-		return "MCP server (toggle)";
+		// resource key resolved through the app's message bundles (share/lang/messages*.properties);
+		// returning a literal would show up untranslated and log a "message not found" warning
+		return "mcp.server-toggle";
 	}
 
 	protected void doAction(TGContext context) {

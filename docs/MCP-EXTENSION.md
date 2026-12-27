@@ -97,19 +97,28 @@ What the import understands: notes, rests, durations from `<type>` + dots +
 `<time-modification>` (triplets included), chords, ties (`tie start/stop` -> the
 receiver's `tiedNote` flag; TG derives ties from adjacency), technical fret/string
 positions (exact - no re-allocation when present), velocities via the note
-`dynamics` attribute, and absolute pitch as a fallback source for string+fret on
-foreign files without tab notation. The two-staff duplication our writer emits is
-merged per (tick, voice) with the tablature pass winning, since it carries explicit
-fret/string data.
+`dynamics` attribute, absolute pitch as a fallback source for string+fret on
+foreign files without tab notation, note effects (see below) and beat-level
+lyrics. The two-staff duplication our writer emits is merged per (tick, voice)
+with the tablature pass winning, since it carries explicit fret/string data -
+lyrics are collected from whichever pass carries them (our writer attaches them
+to the staff-1 pass only).
 
 Known v1 limits (also stated in the tool description):
-- one voice per measure; multi-voice input is rejected with an error, not flattened
-- NOT imported (existing track state is kept): lyrics, tempo, markers, repeats,
-  key/time/clef attributes, articulations, bends, harmonics and other effects -
-  replacing measures therefore resets effects inside the replaced range
+- tempo, markers, repeats and key/time/clef attributes are NOT imported
+  (existing track state is kept); so are pick strokes, graces, trills and
+  tremolo effects, which our writer does not emit either
 - measures must already exist on the track (numbers outside the track's range are
   rejected); inserting/removing measures stays a GUI/milestone-3 concern
 - ties crossing the edge of the replaced range produce warnings, not fixes
+- multi-voice input IS supported now: up to TGBeat.MAX_VOICES (2) voices per beat
+  land as a real layered measure; layer voices at one position with MusicXML
+  `<backup>`/`<forward>` (back-to-back notes are sequential in time and get
+  rejected when they overflow the measure); every voice present must tile the
+  measure exactly (partial tiling would leave silent holes - it is rejected with
+  an actionable message instead). `<technical>` (fret/string) is read from both
+  the standard direct-child-of-note placement and our writer's nested-under-notations
+  form; without it, pitch falls back to a lowest-fret string mapping.
 
 Error contract: tools never break the protocol; failures come back as
 `{isError:true, content:[{type:"text", text:"..."}]}` with actionable messages
@@ -135,12 +144,93 @@ Error contract: tools never break the protocol; failures come back as
   all empty, which would collapse any measure beginning with a rest. Per-voice
   duration sums are validated against `header.getLength()` before anything mutates.
 
+## Note/composition/file tools (milestone 3, batch A)
+
+30 tools total after this batch. New groups:
+
+- **Note operations** - `set_note_velocity(track, measure, beat, string, velocity[, fret, voice])`,
+  `delete_note(...)` and `insert_chord(track, measure, beat, frets{...}[, voice, velocity])`.
+  All address a single note by track/measure/1-based-beat/string with optional `fret`
+  and `voice` disambiguation; ambiguous or missing matches come back as errors naming
+  the candidates. Chords accept `-1` for muted strings.
+- **Composition** - `list_tempo_changes`, `set_tempo(measure, bpm, base?, dotted?)`
+  (`base` = the note value the bpm refers to, e.g. half; conversion is exact),
+  `list_markers`, `set_marker(measure, title, color?)` and `remove_marker(measure)`.
+- **Files** - `save_song(path?, overwrite?)` (path omitted = current file; refuses to
+  silently clobber an existing target when `overwrite:false`), `open_song(path)`
+  (opens in a new tab and focuses it), `list_file_formats`.
+- **Tuplets** - `set_note_duration` now accepts ` t:enters:times` suffixes
+  (`1/8 t:3:2`), restricted to the ratios TuxGuitar's own division menu offers.
+  Because a lone tuplet often leaves a gap no normal duration can fill, tuplet edits
+  are applied through the free-edition code path instead of being rejected by the
+  measure-sum validation; undo/redo restores them exactly.
+- **Effects** - `set_note_effect(track, measure, beat, string[, fret, voice], effect, value)`
+  sets one note effect deterministically (the GUI's toggle actions invert state from
+  selections and are unsuitable for agents). Boolean effects: palm_mute, staccato,
+  let_ring, ghost_note, hammer, slide, vibrato, tapping, slapping, popping, fade_in,
+  accentuated, heavy_accentuated, dead_note; typed: harmonic = none/natural/artificial/
+  tapped/pinch/semi. Runs as a lazily registered first-class action
+  (`action.mcp.set-note-effect`, same wiring pattern as the replace-measures action)
+  so each change is one atomic Ctrl+Z step; `get_measure` dumps active effects per note.
+
+Action-wiring gotcha found here: `TGSetDurationAction` is registered with the
+beat-range undoable controller, which requires `ATTRIBUTE_BEAT_RANGE` - without it
+the pre-execution listener throws before the action body runs and the call fails
+SILENTLY (ok response, no change). The tool passes `TGBeatRange.single(beat)`.
+Always check a target action's registration controllers for required attributes.
+
+## Effect import, lyric realignment & hardening (milestone 3, final batch)
+
+- **Effects through `replace_measures_from_musicxml`** - the set our writer emits
+  round-trips now: `<articulations>` staccato/accent/strong-accent, `<technical>`
+  hammer-on (any type marks the note), tap, harmonic (`natural`/`artificial` ->
+  TGEffectHarmonic TYPE_NATURAL/TYPE_ARTIFICIAL; tapped/pinch/semi are not
+  distinguishable in MusicXML and collapse to artificial on export) and bends.
+  Bend values convert half-semitones (`<bend-alter>`) x2 into TG quarter-semitones,
+  clamped to +/-TGEffectBend.MAX_VALUE_LENGTH; MusicXML carries no per-point timing
+  for the flattened output, so point positions are spread evenly across the note
+  (a lone `<pre-bend/>` starts bent at position 0). Application order is deterministic
+  because TG clears incompatible effects on set: articulations first, typed bend
+  LAST, so a bend wins over a hammer-on when both appear. `<technical>` and
+  `<lyric>` are accepted as direct children of `<note>` and (for technical) nested
+  under `<notations>`.
+- **Lyric realignment** - TGLyric is purely positional (token n = n-th non-rest beat
+  from the track's `from` measure), so replacing measures with a different beat count
+  would silently shift every later syllable. The replace tool now plans a realignment
+  against the PRE-replacement layout and reports it in the result field `lyrics`:
+  - `not-in-document` - no `<lyric>` anywhere; the existing line is kept untouched.
+  - `imported` - the track had no lyrics but the document does: a fresh line starts
+    at the first replaced measure.
+  - `realigned` - contiguous replaced range starting at/after `from`: tokens before
+    the range are kept, the range's tokens come from the document (one per non-rest
+    beat, melisma `syllabic=begin/middle` re-appends TG's `-` suffix), everything
+    after shifts as a block.
+  - `unchanged` - imported tokens equal the current layout; nothing is committed.
+  - `skipped` + warning - non-contiguous range, range starting before `from`, a
+    non-rest beat without lyric text, or whitespace inside a lyric token (TGLyric's
+    space-separated model cannot represent those). The replacement itself still goes
+    through; only the lyric line is left alone.
+  The commit runs as a separate `TGSetTrackLyricsAction` step AFTER the successful
+  replacement, so undoing a lyric-changing replacement takes two Ctrl+Z presses.
+- **Hardening** - XML parsing enables JAXP secure processing (caps entity expansion;
+  DOCTYPE stays allowed because our own writer emits one), on top of the existing
+  loopback-only bind, 2 MiB request-body cap, POST-only endpoint and serialized
+  single-thread handling.
+- **Resource-bundle menu label** - the Tools-menu toggle now returns the resource key
+  `mcp.server-toggle` resolved through the app's message bundles instead of a hardcoded
+  English literal; the plugin ships `share/lang/messages.properties` (en) and
+  `messages_fi.properties` (fi). Returning a literal previously logged a
+  "Message ... not found" warning on every menu rebuild.
+
 ## Roadmap
 
 - Milestone 2: DONE - partial MusicXML reader + `export_measures_musicxml` /
   `replace_measures_from_musicxml` (see above).
-- Milestone 3: multi-voice measure layering on import, effect import (bends,
-  harmonics, articulations, tremolo/picking), lyric alignment across replaced
-  ranges, note add/delete/chord tools, tempo & marker editing, file open/save/export
-  tools, tuplet durations in `set_note_duration`, hardening + resource-bundle menu
-  label.
+- Milestone 3: COMPLETE. Batch A - note add/delete/chord tools, tempo & marker
+  editing, file open/save tools, tuplet durations in `set_note_duration`.
+  Batch B - deterministic `set_note_effect` (custom first-class action).
+  Batch C - multi-voice layering in `replace_measures_from_musicxml` (2 voices,
+  backup/forward choreography, exact per-voice tiling validated post-loop,
+  `<technical>` accepted in both placements). Final batch - MusicXML effect import,
+  lyric realignment/import across replaced ranges, XML secure-processing hardening,
+  resource-bundle menu label. Tool count: 30.

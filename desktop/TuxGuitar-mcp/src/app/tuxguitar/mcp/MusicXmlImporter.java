@@ -25,10 +25,15 @@ import java.util.Map;
  * entries those win outright because they carry explicit fret/string data.
  * Single-staff foreign files work through the pitch fallback instead.
  *
- * Deliberately NOT imported (milestone 3 backlog): lyrics, tempo/metronome,
- * markers, barlines/repeats, key/time/clef attributes, articulations, bends,
- * harmonics and other effects. Replacing measures therefore keeps whatever
- * header state and lyric alignment the track already had.
+ * Note effects that ARE imported (the set our writer emits): articulations
+ * staccato/accent/strong-accent, hammer-on, tap, harmonics (natural/artificial)
+ * and bend point values - per-point bend timing is not carried by MusicXML, so
+ * positions get spread evenly over the note. Lyrics are collected per beat
+ * (first verse only, text + syllabic) for the replace action's realignment.
+ *
+ * Deliberately NOT imported: tempo/metronome, markers, barlines/repeats,
+ * key/time/clef attributes, pick strokes, graces, trills and tremolo effects.
+ * Replacing measures therefore keeps whatever header state the track already had.
  *
  * Pure DOM-to-data parsing: no song-model dependencies, so parse failures
  * surface before any mutation is attempted.
@@ -42,6 +47,16 @@ public class MusicXmlImporter {
 		public Double dynamicsPercent;
 		public boolean tieStart;
 		public boolean tieStop;
+		public boolean staccato;
+		public boolean accent;
+		public boolean strongAccent;
+		public boolean hammer;
+		public boolean tapping;
+		// null, "natural" or "artificial"
+		public String harmonic;
+		// ordered <bend-alter> values in half-semitones; null when the note carries no <bend>
+		public List<Double> bendAlters;
+		public boolean bendPreBend;
 	}
 
 	public static class ParsedVoice {
@@ -57,6 +72,10 @@ public class MusicXmlImporter {
 	public static class ParsedBeat {
 		public long startTicks;
 		public final Map<Integer, ParsedVoice> voices = new LinkedHashMap<Integer, ParsedVoice>();
+		// beat-level lyric of the first note carrying one; the writer attaches lyrics to
+		// the staff-1 voice-0 pass only, so the tab pass that wins note merging drops them
+		public String lyricText;
+		public String lyricSyllabic;
 	}
 
 	public static class ParsedMeasure {
@@ -187,12 +206,36 @@ public class MusicXmlImporter {
 					slot.dynamicsPercent = candidate.dynamicsPercent;
 					slot.tieStart = candidate.tieStart;
 					slot.tieStop = candidate.tieStop;
+					slot.staccato = candidate.staccato;
+					slot.accent = candidate.accent;
+					slot.strongAccent = candidate.strongAccent;
+					slot.hammer = candidate.hammer;
+					slot.tapping = candidate.tapping;
+					slot.harmonic = candidate.harmonic;
+					slot.bendAlters = candidate.bendAlters;
+					slot.bendPreBend = candidate.bendPreBend;
 					voice.slots.add(slot);
 				}
 				if(voice.slots.isEmpty() && !voice.rest && voice.durationTicks <= 0){
 					throw new IllegalArgumentException("measure " + measure.number + ": voice " + (voiceEntry.getKey() + 1) + " at tick " + beat.startTicks + " has neither notes nor a duration");
 				}
 				beat.voices.put(voiceEntry.getKey(), voice);
+			}
+			// beat-level lyric: first candidate carrying one - the writer attaches lyrics to
+			// the staff-1 voice-0 first note only, and the tab pass wins note merging
+			for(List<MergeCandidate> candidates : tickEntry.getValue().values()){
+				boolean found = false;
+				for(MergeCandidate candidate : candidates){
+					if(candidate.lyricText != null){
+						beat.lyricText = candidate.lyricText;
+						beat.lyricSyllabic = candidate.lyricSyllabic;
+						found = true;
+						break;
+					}
+				}
+				if(found){
+					break;
+				}
 			}
 			measure.beats.add(beat);
 		}
@@ -252,10 +295,20 @@ public class MusicXmlImporter {
 				}
 			}else if("pitch".equals(name)){
 				parsePitch(child, candidate);
+			}else if("technical".equals(name)){
+				// standard MusicXML placement: <technical> as a direct child of <note>
+				parseTechnical(child, candidate);
+			}else if("lyric".equals(name)){
+				parseLyric(child, candidate);
+			}else if("articulations".equals(name)){
+				parseArticulations(child, candidate);
 			}else if("notations".equals(name)){
-				// technical notation (fret/string) nests one level down, under <notations>
+				// TuxGuitar's own writer nests technical notation one level down, under <notations>
 				for(Element technical : childElements(child, "technical")){
 					parseTechnical(technical, candidate);
+				}
+				for(Element articulations : childElements(child, "articulations")){
+					parseArticulations(articulations, candidate);
 				}
 			}else if("time-modification".equals(name)){
 				for(Element tm : childElements(child, "actual-notes")){
@@ -304,10 +357,82 @@ public class MusicXmlImporter {
 
 	private static void parseTechnical(Element technicalEl, MergeCandidate candidate) {
 		for(Element child : directChildren(technicalEl)){
-			if("string".equals(child.getTagName())){
+			String name = child.getTagName();
+			if("string".equals(name)){
 				candidate.string = (int)parseLong(child.getTextContent(), "technical string");
-			}else if("fret".equals(child.getTagName())){
+			}else if("fret".equals(name)){
 				candidate.fret = (int)parseLong(child.getTextContent(), "technical fret");
+			}else if("hammer-on".equals(name)){
+				// both type="start" and type="stop" mark the hammered note in TuxGuitar's per-note flag model
+				candidate.hammer = true;
+			}else if("tap".equals(name)){
+				candidate.tapping = true;
+			}else if("harmonic".equals(name)){
+				candidate.harmonic = "natural";
+				for(Element h : directChildren(child)){
+					if("artificial".equals(h.getTagName())){
+						candidate.harmonic = "artificial";
+					}
+				}
+			}else if("bend".equals(name)){
+				parseBend(child, candidate);
+			}
+		}
+	}
+
+	private static void parseArticulations(Element articulationsEl, MergeCandidate candidate) {
+		for(Element child : directChildren(articulationsEl)){
+			String name = child.getTagName();
+			if("staccato".equals(name)){
+				candidate.staccato = true;
+			}else if("accent".equals(name)){
+				candidate.accent = true;
+			}else if("strong-accent".equals(name)){
+				candidate.strongAccent = true;
+			}
+		}
+	}
+
+	/** First <lyric> element with non-empty text wins; further verses are ignored (TGLyric holds one line). */
+	private static void parseLyric(Element lyricEl, MergeCandidate candidate) {
+		if(candidate.lyricText != null){
+			return;
+		}
+		String text = null;
+		String syllabic = null;
+		for(Element child : directChildren(lyricEl)){
+			if("text".equals(child.getTagName())){
+				text = child.getTextContent();
+			}else if("syllabic".equals(child.getTagName())){
+				syllabic = child.getTextContent().trim();
+			}
+		}
+		if(text != null && text.trim().length() > 0){
+			candidate.lyricText = text;
+			candidate.lyricSyllabic = syllabic;
+		}
+	}
+
+	private static void parseBend(Element bendEl, MergeCandidate candidate) {
+		boolean first = candidate.bendAlters == null || candidate.bendAlters.isEmpty();
+		for(Element child : directChildren(bendEl)){
+			String name = child.getTagName();
+			if("bend-alter".equals(name)){
+				double alter;
+				try{
+					alter = Double.parseDouble(child.getTextContent().trim());
+				}catch(NumberFormatException nfe){
+					throw new IllegalArgumentException("non-numeric <bend-alter> value: '" + child.getTextContent() + "'");
+				}
+				if(Double.isNaN(alter) || Double.isInfinite(alter)){
+					throw new IllegalArgumentException("<bend-alter> is not a finite number: '" + child.getTextContent() + "'");
+				}
+				if(candidate.bendAlters == null){
+					candidate.bendAlters = new ArrayList<Double>();
+				}
+				candidate.bendAlters.add(Double.valueOf(alter));
+			}else if("pre-bend".equals(name) && first){
+				candidate.bendPreBend = true;
 			}
 		}
 	}
@@ -337,6 +462,16 @@ public class MusicXmlImporter {
 		Double dynamicsPercent;
 		boolean tieStart;
 		boolean tieStop;
+		boolean staccato;
+		boolean accent;
+		boolean strongAccent;
+		boolean hammer;
+		boolean tapping;
+		String harmonic;
+		List<Double> bendAlters;
+		boolean bendPreBend;
+		String lyricText;
+		String lyricSyllabic;
 	}
 
 	// ---------------------------------------------------------------- dom helpers
@@ -345,6 +480,13 @@ public class MusicXmlImporter {
 		DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
 		factory.setValidating(false);
 		factory.setNamespaceAware(false);
+		// caps entity expansion (billion-laughs style internal blowups) without banning the
+		// DOCTYPE our own writer emits - disallow-doctype-decl would reject every export
+		try{
+			factory.setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true);
+		}catch(Exception ignored){
+			// feature unsupported by this parser: the entity resolver below still blocks fetches
+		}
 		// exported documents reference the external MusicXML DTD; never fetch it
 		disable(factory, "http://apache.org/xml/features/nonvalidating/load-external-dtd");
 		disable(factory, "http://xml.org/sax/features/external-general-entities");

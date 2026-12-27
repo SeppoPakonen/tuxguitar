@@ -20,10 +20,13 @@ import app.tuxguitar.song.models.TGBeat;
 import app.tuxguitar.song.models.TGDuration;
 import app.tuxguitar.song.models.TGMeasure;
 import app.tuxguitar.song.models.TGNote;
+import app.tuxguitar.song.models.TGNoteEffect;
 import app.tuxguitar.song.models.TGSong;
 import app.tuxguitar.song.models.TGTrack;
 import app.tuxguitar.song.models.TGVelocities;
 import app.tuxguitar.song.models.TGVoice;
+import app.tuxguitar.song.models.effects.TGEffectBend;
+import app.tuxguitar.song.models.effects.TGEffectHarmonic;
 import app.tuxguitar.util.TGContext;
 import app.tuxguitar.util.singleton.TGSingletonFactory;
 import app.tuxguitar.util.singleton.TGSingletonUtil;
@@ -44,12 +47,19 @@ import java.util.Map;
  * Validation happens up front and mutates nothing on failure: collected
  * problems are appended to the ATTRIBUTE_ERRORS list the caller supplies.
  * Beat construction mirrors the GP importer pattern (factory beats with
- * cumulative QUARTER_TIME-tick starts, voice.addNote, direct measure.addBeat),
- * followed by the usual precise-start recomputation and tie fixing.
+ * cumulative QUARTER_TIME-tick starts, voice.addNote, direct measure.addBeat);
+ * beat preciseStarts are accumulated manually (the manager's own recompute would
+ * drop interior rests and realign the first beat), followed by tie fixing.
  *
- * Known v1 limitation: one voice per measure. Measures whose imported notes
- * span more than one voice index are rejected with an actionable error rather
- * than silently flattened (layered voices would need note splitting/ties).
+ * Voice handling: up to TGBeat.MAX_VOICES (2) voices per beat are imported as a
+ * real layered measure - each voice keeps its own durations and the beat advances
+ * by the longest voice. Every voice present must tile the measure exactly; voices
+ * beyond the limit or timelines overflowing the measure end are rejected with an
+ * actionable error rather than silently flattened.
+ *
+ * Note effects (articulations, hammer-ons, taps, harmonics, bends) carried by the
+ * MusicXML are applied to the constructed notes; see applyNoteEffects for the
+ * precedence rules when incompatible effects collide.
  */
 public class TGMCPReplaceMeasuresAction extends TGActionBase {
 
@@ -104,13 +114,27 @@ public class TGMCPReplaceMeasuresAction extends TGActionBase {
 		int fret;
 		Integer velocity;
 		boolean tieStop;
+		boolean staccato;
+		boolean accent;
+		boolean strongAccent;
+		boolean hammer;
+		boolean tapping;
+		String harmonic;
+		List<Double> bendAlters;
+		boolean bendPreBend;
 	}
 
-	private static class PlannedBeat {
-		long ticks;
+	private static class PlannedVoiceContent {
+		int voiceIndex;
 		TGDuration duration;
 		boolean rest;
 		List<PlannedSlot> slots = new ArrayList<PlannedSlot>();
+	}
+
+	private static class PlannedBeat {
+		long advanceTicks;
+		long advancePrecise;
+		List<PlannedVoiceContent> contents = new ArrayList<PlannedVoiceContent>();
 	}
 
 	// ---------------------------------------------------------------- execution
@@ -143,121 +167,202 @@ public class TGMCPReplaceMeasuresAction extends TGActionBase {
 		if(errors.size() > 0){
 			return;
 		}
-
 		// phase 2: apply
 		for(Map.Entry<TGMeasure, List<PlannedBeat>> entry : plan.entrySet()){
 			TGMeasure measure = entry.getKey();
 			measureManager.cleanMeasure(measure);
 			long tick = 0;
 			// precise starts are accumulated manually: updateBeatsPreciseStart() would DELETE
-			// beats whose voices are all empty (rests), collapsing measures that begin with one
+			// beats whose voices are all empty (interior rests), collapsing the timeline, and it
+			// force-aligns the first beat to the measure start (destroying leading rests)
 			long precise = measure.getPreciseStart();
 			for(PlannedBeat plannedBeat : entry.getValue()){
 				TGBeat beat = factory.newBeat();
 				beat.setStart(tick);
 				beat.setPreciseStart(precise);
 				measure.addBeat(beat);
-				tick += plannedBeat.ticks;
-				precise += plannedBeat.duration.getPreciseTime();
-				TGVoice voice = beat.getVoice(0);
-				voice.getDuration().copyFrom(plannedBeat.duration);
-				if(plannedBeat.rest || plannedBeat.slots.isEmpty()){
-					voice.setEmpty(true);
-					continue;
-				}
-				voice.setEmpty(false);
-				for(PlannedSlot slot : plannedBeat.slots){
-					TGNote note = factory.newNote();
-					note.setString(slot.string);
-					note.setValue(slot.fret);
-					if(slot.velocity != null){
-						note.setVelocity(slot.velocity.intValue());
+				tick += plannedBeat.advanceTicks;
+				precise += plannedBeat.advancePrecise;
+				for(PlannedVoiceContent content : plannedBeat.contents){
+					TGVoice voice = beat.getVoice(content.voiceIndex);
+					voice.getDuration().copyFrom(content.duration);
+					if(content.rest || content.slots.isEmpty()){
+						voice.setEmpty(true);
+						continue;
 					}
-					note.setTiedNote(slot.tieStop);
-					voice.addNote(note);
+					voice.setEmpty(false);
+					for(PlannedSlot slot : content.slots){
+						TGNote note = factory.newNote();
+						note.setString(slot.string);
+						note.setValue(slot.fret);
+						if(slot.velocity != null){
+							note.setVelocity(slot.velocity.intValue());
+						}
+						note.setTiedNote(slot.tieStop);
+						applyNoteEffects(note, slot, factory);
+						voice.addNote(note);
+					}
 				}
 			}
 		}
 		trackManager.fixInvalidTiedNotes(track);
 	}
 
+	/**
+	 * Maps the parsed effect payload onto a fresh note's TGNoteEffect. Application
+	 * order matters because TG clears incompatible effects when a flag is set:
+	 * boolean articulations first, then the typed bend LAST so a bend wins over a
+	 * hammer-on (setBend clears the hammer flag) when both appear in one note.
+	 */
+	private static void applyNoteEffects(TGNote note, PlannedSlot slot, TGFactory factory){
+		TGNoteEffect effect = note.getEffect();
+		if(slot.tapping){
+			effect.setTapping(true);
+		}
+		if(slot.staccato){
+			effect.setStaccato(true);
+		}
+		if(slot.accent){
+			effect.setAccentuatedNote(true);
+		}
+		if(slot.strongAccent){
+			effect.setHeavyAccentuatedNote(true);
+		}
+		if(slot.hammer){
+			effect.setHammer(true);
+		}
+		if(slot.harmonic != null){
+			TGEffectHarmonic harmonic = factory.newEffectHarmonic();
+			harmonic.setType("natural".equals(slot.harmonic) ? TGEffectHarmonic.TYPE_NATURAL : TGEffectHarmonic.TYPE_ARTIFICIAL);
+			effect.setHarmonic(harmonic);
+		}
+		if(slot.bendAlters != null && !slot.bendAlters.isEmpty()){
+			int count = slot.bendAlters.size();
+			TGEffectBend bend = factory.newEffectBend();
+			for(int i = 0 ; i < count ; i ++ ){
+				// MusicXML stores bends in half-semitones; TG bend values are quarter-semitones
+				int value = (int)Math.round(slot.bendAlters.get(i).doubleValue() * 2);
+				if(value > TGEffectBend.MAX_VALUE_LENGTH){
+					value = TGEffectBend.MAX_VALUE_LENGTH;
+				}else if(value < -TGEffectBend.MAX_VALUE_LENGTH){
+					value = -TGEffectBend.MAX_VALUE_LENGTH;
+				}
+			// MusicXML carries no per-point timing for our writer's flattened output,
+			// so positions are spread evenly across the note; a lone pre-bend starts bent
+			int position;
+			if(count == 1){
+				position = slot.bendPreBend ? 0 : 12;
+			}else{
+				position = (int)Math.round(12.0 * i / (count - 1));
+			}
+			bend.addPoint(position, value);
+			}
+			effect.setBend(bend);
+		}
+	}
+
 	private static List<PlannedBeat> planMeasure(TGTrack track, TGMeasure measure,
 			MusicXmlImporter.ParsedMeasure parsedMeasure, TGFactory factory, List<String> errors) {
-		List<PlannedBeat> plannedBeats = new ArrayList<PlannedBeat>();
 		long capacity = measure.getHeader().getLength();
 		int stringCount = track.stringCount();
 		int fretCap = track.getMaxFret() > 0 ? track.getMaxFret() : 24;
-		long voiceTotal = 0;
+		long[] voiceTotals = new long[TGBeat.MAX_VOICES];
+		List<PlannedBeat> plannedBeats = new ArrayList<PlannedBeat>();
+		long globalTick = 0;
 
 		for(MusicXmlImporter.ParsedBeat parsedBeat : parsedMeasure.beats){
-			if(parsedBeat.voices.size() > 1){
-				errors.add("measure " + parsedMeasure.number + ": imported notes span " + parsedBeat.voices.size()
-					+ " voices at one position; only single-voice measures are supported (milestone 3 will add layering)");
+			if(parsedBeat.voices.isEmpty()){
+				errors.add("measure " + parsedMeasure.number + ": beat at tick " + parsedBeat.startTicks + " carries no voice content");
 				return new ArrayList<PlannedBeat>();
 			}
-			Map.Entry<Integer, MusicXmlImporter.ParsedVoice> voiceEntry = parsedBeat.voices.entrySet().iterator().next();
-			int voiceIndex = voiceEntry.getKey().intValue();
-			if(voiceIndex != 0){
-				errors.add("measure " + parsedMeasure.number + ": imported notes use voice " + (voiceIndex + 1)
-					+ "; only voice 1 is supported for now");
-				return new ArrayList<PlannedBeat>();
-			}
-			MusicXmlImporter.ParsedVoice parsedVoice = voiceEntry.getValue();
 			PlannedBeat plannedBeat = new PlannedBeat();
-			TGDuration duration = resolveDuration(factory, parsedMeasure, parsedVoice,
-					"measure " + parsedMeasure.number, errors);
-			if(duration == null){
+			long maxTicks = 0;
+			long maxPrecise = 0;
+			for(Map.Entry<Integer, MusicXmlImporter.ParsedVoice> voiceEntry : parsedBeat.voices.entrySet()){
+				int voiceIndex = voiceEntry.getKey().intValue();
+				if(voiceIndex < 0 || voiceIndex >= TGBeat.MAX_VOICES){
+					errors.add("measure " + parsedMeasure.number + ": imported notes use voice " + (voiceIndex + 1)
+						+ "; TuxGuitar beats carry at most " + TGBeat.MAX_VOICES + " voices");
+					return new ArrayList<PlannedBeat>();
+				}
+				MusicXmlImporter.ParsedVoice parsedVoice = voiceEntry.getValue();
+				TGDuration duration = resolveDuration(factory, parsedMeasure, parsedVoice,
+						"measure " + parsedMeasure.number + " voice " + (voiceIndex + 1), errors);
+				if(duration == null){
+					return new ArrayList<PlannedBeat>();
+				}
+				voiceTotals[voiceIndex] += duration.getTime();
+				PlannedVoiceContent content = new PlannedVoiceContent();
+				content.voiceIndex = voiceIndex;
+				content.duration = duration;
+				content.rest = parsedVoice.rest;
+				for(MusicXmlImporter.ParsedSlot parsedSlot : parsedVoice.slots){
+					PlannedSlot slot = new PlannedSlot();
+					Integer string = parsedSlot.string;
+					Integer fret = parsedSlot.fret;
+					if(string == null || fret == null){
+						if(parsedSlot.semitones == null){
+							errors.add("measure " + parsedMeasure.number + " voice " + (voiceIndex + 1) + ": note has neither technical string/fret nor a pitch to derive them from");
+							return new ArrayList<PlannedBeat>();
+						}
+						int[] position = findStringFret(track, parsedSlot.semitones.intValue(), stringCount, fretCap);
+						if(position == null){
+							errors.add("measure " + parsedMeasure.number + " voice " + (voiceIndex + 1) + ": no string/fret combination produces pitch semitone " + parsedSlot.semitones + " within frets 0.." + fretCap);
+							return new ArrayList<PlannedBeat>();
+						}
+						string = Integer.valueOf(position[0]);
+						fret = Integer.valueOf(position[1]);
+					}
+					if(string.intValue() < 1 || string.intValue() > stringCount){
+						errors.add("measure " + parsedMeasure.number + ": string " + string + " out of range 1.." + stringCount);
+						return new ArrayList<PlannedBeat>();
+					}
+					if(fret.intValue() < 0 || fret.intValue() > MAX_SANITY_FRET){
+						errors.add("measure " + parsedMeasure.number + ": fret " + fret + " out of plausible range 0.." + MAX_SANITY_FRET);
+						return new ArrayList<PlannedBeat>();
+					}
+					slot.string = string.intValue();
+					slot.fret = fret.intValue();
+					if(parsedSlot.dynamicsPercent != null){
+						slot.velocity = Integer.valueOf((int)Math.round(parsedSlot.dynamicsPercent.doubleValue() / 100.0 * TGVelocities.DEFAULT));
+					}
+					slot.tieStop = parsedSlot.tieStop;
+					slot.staccato = parsedSlot.staccato;
+					slot.accent = parsedSlot.accent;
+					slot.strongAccent = parsedSlot.strongAccent;
+					slot.hammer = parsedSlot.hammer;
+					slot.tapping = parsedSlot.tapping;
+					slot.harmonic = parsedSlot.harmonic;
+					slot.bendAlters = parsedSlot.bendAlters;
+					slot.bendPreBend = parsedSlot.bendPreBend;
+					content.slots.add(slot);
+				}
+				plannedBeat.contents.add(content);
+				maxTicks = Math.max(maxTicks, duration.getTime());
+				maxPrecise = Math.max(maxPrecise, duration.getPreciseTime());
+			}
+			globalTick += maxTicks;
+			if(globalTick > capacity){
+				errors.add("measure " + parsedMeasure.number + ": the imported timeline extends to tick " + globalTick
+					+ " but the measure holds " + capacity + "; layer voices at the same position with MusicXML <backup>/<forward>, not back-to-back notes");
 				return new ArrayList<PlannedBeat>();
 			}
-			plannedBeat.duration = duration;
-			plannedBeat.ticks = duration.getTime();
-			plannedBeat.rest = parsedVoice.rest;
-			for(MusicXmlImporter.ParsedSlot parsedSlot : parsedVoice.slots){
-				PlannedSlot slot = new PlannedSlot();
-				Integer string = parsedSlot.string;
-				Integer fret = parsedSlot.fret;
-				if(string == null || fret == null){
-					if(parsedSlot.semitones == null){
-						errors.add("measure " + parsedMeasure.number + ": note has neither technical string/fret nor a pitch to derive them from");
-						return new ArrayList<PlannedBeat>();
-					}
-					int[] position = findStringFret(track, parsedSlot.semitones.intValue(), stringCount, fretCap);
-					if(position == null){
-						errors.add("measure " + parsedMeasure.number + ": no string/fret combination produces pitch semitone " + parsedSlot.semitones + " within frets 0.." + fretCap);
-						return new ArrayList<PlannedBeat>();
-					}
-					string = Integer.valueOf(position[0]);
-					fret = Integer.valueOf(position[1]);
-				}
-				if(string.intValue() < 1 || string.intValue() > stringCount){
-					errors.add("measure " + parsedMeasure.number + ": string " + string + " out of range 1.." + stringCount);
-					return new ArrayList<PlannedBeat>();
-				}
-				if(fret.intValue() < 0 || fret.intValue() > MAX_SANITY_FRET){
-					errors.add("measure " + parsedMeasure.number + ": fret " + fret + " out of plausible range 0.." + MAX_SANITY_FRET);
-					return new ArrayList<PlannedBeat>();
-				}
-				slot.string = string.intValue();
-				slot.fret = fret.intValue();
-				if(parsedSlot.dynamicsPercent != null){
-					slot.velocity = Integer.valueOf((int)Math.round(parsedSlot.dynamicsPercent.doubleValue() / 100.0 * TGVelocities.DEFAULT));
-				}
-				slot.tieStop = parsedSlot.tieStop;
-				plannedBeat.slots.add(slot);
-			}
+			plannedBeat.advanceTicks = maxTicks;
+			plannedBeat.advancePrecise = maxPrecise;
 			plannedBeats.add(plannedBeat);
-			voiceTotal += plannedBeat.ticks;
 		}
-
-		if(voiceTotal != capacity){
-			errors.add("measure " + parsedMeasure.number + ": imported durations sum to " + voiceTotal + " ticks but the measure holds " + capacity
-				+ " (" + measure.getHeader().getTimeSignature().getNumerator() + "/"
-				+ measure.getHeader().getTimeSignature().getDenominator().getValue() + "); adjust the note values");
-			return new ArrayList<PlannedBeat>();
+		// every voice that appears must tile the measure exactly - partial tiling would
+		// leave silent holes behind (the manual beat construction does not gap-fill)
+		for(int voiceIndex = 0 ; voiceIndex < TGBeat.MAX_VOICES ; voiceIndex ++ ){
+			if(voiceTotals[voiceIndex] > 0 && voiceTotals[voiceIndex] != capacity){
+				errors.add("measure " + parsedMeasure.number + ": voice " + (voiceIndex + 1) + " durations sum to " + voiceTotals[voiceIndex]
+					+ " ticks but the measure holds " + capacity + " (" + measure.getHeader().getTimeSignature().getNumerator()
+					+ "/" + measure.getHeader().getTimeSignature().getDenominator().getValue() + "); every voice must tile the measure exactly - adjust note values or add explicit rests");
+				return new ArrayList<PlannedBeat>();
+			}
 		}
 		return plannedBeats;
 	}
-
 	private static TGDuration resolveDuration(TGFactory factory, MusicXmlImporter.ParsedMeasure parsedMeasure,
 			MusicXmlImporter.ParsedVoice parsedVoice, String where, List<String> errors) {
 		if(parsedVoice.typeName != null){
