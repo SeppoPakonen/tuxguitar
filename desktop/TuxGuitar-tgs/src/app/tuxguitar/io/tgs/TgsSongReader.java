@@ -67,6 +67,17 @@ public class TgsSongReader implements TGSongReader {
 		int lyricFrom = 1;
 	}
 
+	/** One song-level "chan:" registry line: a channel including those no track references. */
+	private static class ChannelRecord {
+		int channelId;
+		short bank;
+		short program;
+		short volume;
+		short balance;
+		String name;
+		List<String[]> parameters = new ArrayList<String[]>();
+	}
+
 	public TGFileFormat getFileFormat(){
 		return TgsSongWriter.FILE_FORMAT;
 	}
@@ -78,6 +89,7 @@ public class TgsSongReader implements TGSongReader {
 
 			TGSong song = factory.newSong();
 			List<TrackData> tracks = new ArrayList<TrackData>();
+			List<ChannelRecord> channels = new ArrayList<ChannelRecord>();
 			TrackData currentTrack = null;
 			MeasureData currentMeasure = null;
 			boolean inNotesHeader = false;
@@ -100,6 +112,26 @@ public class TgsSongReader implements TGSongReader {
 				String trimmed = line.trim();
 				String indent = line.substring(0, line.length() - trimmed.length());
 
+				if(trimmed.startsWith("chan:") && !trimmed.startsWith("channel")){
+					// channel registry row (song-level): keeps orphan channels that no
+					// track references, so GM channel routing stays identical on reload
+					List<String> cells = TgsGrammar.split(stripComment(trimmed.substring(5)));
+					ChannelRecord cr = new ChannelRecord();
+					cr.channelId = TgsGrammar.parseInt(cells.get(0), -1);
+					cr.bank = (short)TgsGrammar.parseInt(cells.size() > 1 ? cells.get(1) : String.valueOf(TGChannel.DEFAULT_BANK), TGChannel.DEFAULT_BANK);
+					cr.program = (short)TgsGrammar.parseInt(cells.size() > 2 ? cells.get(2) : String.valueOf(TGChannel.DEFAULT_PROGRAM), TGChannel.DEFAULT_PROGRAM);
+					cr.volume = (short)TgsGrammar.parseInt(cells.size() > 3 ? cells.get(3) : String.valueOf(TGChannel.DEFAULT_VOLUME), TGChannel.DEFAULT_VOLUME);
+					cr.balance = (short)TgsGrammar.parseInt(cells.size() > 4 ? cells.get(4) : String.valueOf(TGChannel.DEFAULT_BALANCE), TGChannel.DEFAULT_BALANCE);
+					cr.name = cells.size() > 5 && cells.get(5).length() > 0 ? cells.get(5) : null;
+					for(int ci = 6 ; ci < cells.size() ; ci ++ ){
+						int eq = cells.get(ci).indexOf('=');
+						if(eq > 0){
+							cr.parameters.add(new String[]{ cells.get(ci).substring(0, eq), cells.get(ci).substring(eq + 1) });
+						}
+					}
+					channels.add(cr);
+					continue;
+				}
 				if(trimmed.startsWith("track") && Character.isDigit(trimmed.charAt(5)) && trimmed.endsWith(":")){
 					currentTrack = new TrackData();
 					tracks.add(currentTrack);
@@ -154,8 +186,11 @@ public class TgsSongReader implements TGSongReader {
 					inNotesHeader = true;
 					continue;
 				}
-				if(inNotesHeader && currentBeatRows != null && !trimmed.contains("{") && !trimmed.endsWith(":")){
-					// data rows are CSV cells only while a notes block header was just seen
+				if(inNotesHeader && currentBeatRows != null && trimmed.length() > 0 && Character.isDigit(trimmed.charAt(0))){
+					// data rows are recognized by their leading numeric beat position, NOT by
+					// shape heuristics: annotation payloads may legitimately end with ':'
+					// (e.g. "tx:Voi muuttaa D:"), which older endsWith(":") checks mistook
+					// for a section header and silently dropped.
 					List<String> cells = TgsGrammar.split(stripComment(trimmed));
 					if(cells.size() >= 5){
 						NoteRow row = new NoteRow();
@@ -177,16 +212,29 @@ public class TgsSongReader implements TGSongReader {
 				// unknown statement inside a track block: skip (forward compatible)
 			}
 
-			buildSong(factory, song, tracks);
+			buildSong(factory, song, tracks, channels);
 			handle.setSong(song);
 		}catch(Exception e){
 			throw new TGFileFormatException(e);
 		}
 	}
 
+	/** Cuts at the first '#' that is OUTSIDE a quoted cell; quoted values keep '#'. */
 	private String stripComment(String value){
-		int hash = value.indexOf('#');
-		return hash >= 0 ? value.substring(0, hash) : value;
+		boolean inQuote = false;
+		for(int i = 0 ; i < value.length() ; i ++ ){
+			char c = value.charAt(i);
+			if(c == '"'){
+				if(inQuote && i + 1 < value.length() && value.charAt(i + 1) == '"'){
+					i ++; // doubled quote inside a quoted cell
+				}else{
+					inQuote = !inQuote;
+				}
+			}else if(c == '#' && !inQuote){
+				return value.substring(0, i);
+			}
+		}
+		return value;
 	}
 
 	private void splitProps(List<String> target, String text){
@@ -227,7 +275,29 @@ public class TgsSongReader implements TGSongReader {
 		return trimmed;
 	}
 
-	private void buildSong(TGFactory factory, TGSong song, List<TrackData> tracks) throws TGFileFormatException {
+	private void buildSong(TGFactory factory, TGSong song, List<TrackData> tracks, List<ChannelRecord> channelRecords) throws TGFileFormatException {
+		// Phase 0: channel registry in file order. The insertion order and full membership
+		// (including channels no track references) must match the original song exactly,
+		// because GMChannelRouterConfigurator assigns MIDI channels by iterating it.
+		for(ChannelRecord cr : channelRecords){
+			TGChannel channel = factory.newChannel();
+			channel.setChannelId(cr.channelId);
+			channel.setBank(cr.bank);
+			channel.setProgram(cr.program);
+			channel.setVolume(cr.volume);
+			channel.setBalance(cr.balance);
+			if(cr.name != null){
+				channel.setName(cr.name);
+			}
+			for(String[] param : cr.parameters){
+				TGChannelParameter parameter = factory.newChannelParameter();
+				parameter.setKey(param[0]);
+				parameter.setValue(param[1]);
+				channel.addParameter(parameter);
+			}
+			song.addChannel(channel);
+		}
+
 		// Phase A: song-global measure headers keyed by the declared global measure number.
 		int headerCount = 0;
 		for(TrackData trackData : tracks){
@@ -348,6 +418,10 @@ public class TgsSongReader implements TGSongReader {
 				header.setRepeatOpen(true);
 			}else if(part.startsWith("rep:c")){
 				header.setRepeatClose(TgsGrammar.parseInt(part.substring(5), -1));
+			}else if(part.startsWith("alt:")){
+				// volta / alternate-ending bitmask: bit N = ending N+1 is active here;
+				// MusicXMLWriter renders <ending> barlines from this exact field
+				header.setRepeatAlternative(TgsGrammar.parseInt(part.substring(4), 0));
 			}else if(part.startsWith("feel:t")){
 				header.setTripletFeel(TgsGrammar.parseInt(part.substring(6), TGMeasureHeader.TRIPLET_FEEL_NONE));
 			}

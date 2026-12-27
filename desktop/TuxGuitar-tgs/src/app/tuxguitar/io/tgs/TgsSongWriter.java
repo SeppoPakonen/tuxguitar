@@ -94,6 +94,27 @@ public class TgsSongWriter implements TGSongWriter {
 		value("transcriber", song.getTranscriber());
 		value("comments", song.getComments());
 
+		// Channel registry: one row per channel in iteration order, including channels no
+		// track references. GMChannelRouterConfigurator assigns MIDI channels by walking
+		// this exact list, so both membership and order must survive the round-trip.
+		Iterator<TGChannel> channels = song.getChannels();
+		while(channels.hasNext()){
+			TGChannel channel = channels.next();
+			List<Object> cells = new java.util.ArrayList<Object>();
+			cells.add(channel.getChannelId());
+			cells.add(channel.getBank());
+			cells.add(channel.getProgram());
+			cells.add(channel.getVolume());
+			cells.add(channel.getBalance());
+			cells.add(channel.getName() == null ? "" : channel.getName());
+			Iterator<TGChannelParameter> params = channel.getParameters();
+			while(params.hasNext()){
+				TGChannelParameter param = params.next();
+				cells.add(param.getKey() + "=" + param.getValue());
+			}
+			line("chan:" + TgsGrammar.row(cells.toArray()));
+		}
+
 		int tracks = song.countTracks();
 		for(int i = 0 ; i < tracks ; i ++ ){
 			writeTrack(song, song.getTrack(i), i);
@@ -254,6 +275,11 @@ public class TgsSongWriter implements TGSongWriter {
 		if(measure.getRepeatClose() > 0){
 			appendHeaderPart(header, "rep:c" + measure.getRepeatClose());
 		}
+		TGMeasureHeader hdr = measure.getHeader();
+		if(hdr != null && hdr.getRepeatAlternative() != 0){
+			// volta / alternate-ending bitmask; MusicXML renders <ending> barlines from it
+			appendHeaderPart(header, "alt:" + hdr.getRepeatAlternative());
+		}
 		TGMarker marker = measure.getMarker();
 		if(marker != null){
 			// emit for empty titles too: a present-but-unnamed marker still renders
@@ -295,55 +321,75 @@ public class TgsSongWriter implements TGSongWriter {
 		for(int bi = 0 ; bi < beats.size() ; bi ++ ){
 			TGBeat beat = beats.get(bi);
 			StringBuilder rows = new StringBuilder();
+			boolean anyDurationVoice = false;
 			for(int v = 0 ; v < TGBeat.MAX_VOICES ; v ++ ){
 				TGVoice voice = beat.getVoice(v);
-				if(voice == null || voice.countNotes() == 0){
+				if(voice == null){
 					continue;
 				}
-				for(int n = 0 ; n < voice.countNotes() ; n ++ ){
-					TGNote note = voice.getNote(n);
+				if(voice.countNotes() > 0){
+					for(int n = 0 ; n < voice.countNotes() ; n ++ ){
+						TGNote note = voice.getNote(n);
+						if(rows.length() > 0){
+							rows.append("\n");
+						}
+						String eff = formatEffects(note.getEffect());
+						if(note.isTiedNote()){
+							eff = "-".equals(eff) ? "nt" : eff + ";nt";
+						}
+						if(note.getVelocity() != app.tuxguitar.song.models.TGVelocities.DEFAULT){
+							eff = "-".equals(eff) ? "v" + note.getVelocity() : eff + ";v" + note.getVelocity();
+						}
+						rows.append("    ")
+							.append(TgsGrammar.row(
+								formatPosition(ticks),
+								v,
+								note.getString() > 0 ? note.getString() : "-",
+								note.getValue(),
+								formatDuration(voice.getDuration()),
+								eff
+							));
+					}
+				}else if(voice.getDuration() != null){
+					anyDurationVoice = true;
+					if(voice.isEmpty() && isDefaultDuration(voice.getDuration())){
+						continue; // reader rebuilds exactly this state; no row needed
+					}
+					// noteless voice holding a noteworthy rest: autoCompleteSilences and the
+					// MusicXML writer consume both its duration AND its cleared empty-flag
+					// state (an empty flag is indistinguishable from the default at read
+					// time), so the row must carry it explicitly.
 					if(rows.length() > 0){
 						rows.append("\n");
-					}
-					String eff = formatEffects(note.getEffect());
-					if(note.isTiedNote()){
-						eff = "-".equals(eff) ? "nt" : eff + ";nt";
-					}
-					if(note.getVelocity() != app.tuxguitar.song.models.TGVelocities.DEFAULT){
-						eff = "-".equals(eff) ? "v" + note.getVelocity() : eff + ";v" + note.getVelocity();
 					}
 					rows.append("    ")
 						.append(TgsGrammar.row(
 							formatPosition(ticks),
 							v,
-							note.getString() > 0 ? note.getString() : "-",
-							note.getValue(),
+							"-",
+							"-",
 							formatDuration(voice.getDuration()),
-							eff
+							"-"
 						));
 				}
 			}
-			if(rows.length() == 0){
-				// pure rest beat: one row carrying the duration, no string/value
-				TGDuration duration = null;
-				int restVoice = -1;
-				for(int v = 0 ; v < TGBeat.MAX_VOICES && duration == null ; v ++ ){
+			if(rows.length() == 0 && anyDurationVoice){
+				// beat without emitted rows but with rested voices (e.g. an all-empty beat
+				// in an un-normalized model): still emit one row so the beat is not lost
+				for(int v = 0 ; v < TGBeat.MAX_VOICES ; v ++ ){
 					TGVoice voice = beat.getVoice(v);
 					if(voice != null && voice.getDuration() != null){
-						duration = voice.getDuration();
-						restVoice = v;
+						rows.append("    ")
+							.append(TgsGrammar.row(
+								formatPosition(ticks),
+								v,
+								"-",
+								"-",
+								formatDuration(voice.getDuration()),
+								"-"
+							));
+						break;
 					}
-				}
-				if(duration != null){
-					rows.append("    ")
-						.append(TgsGrammar.row(
-							formatPosition(ticks),
-							restVoice,
-							"-",
-							"-",
-							formatDuration(duration),
-							"-"
-						));
 				}
 			}
 			app.tuxguitar.song.models.TGText beatText = beat.getText();
@@ -370,6 +416,16 @@ public class TgsSongWriter implements TGSongWriter {
 			ticks += beatTicks(beat);
 			b ++;
 		}
+	}
+
+	/** True when the duration equals what TGFactory.newDuration() constructs (QUARTER,
+	 *  undotted, normal division); such rows can be omitted losslessly because the
+	 *  reader's freshly built voices carry exactly this state. */
+	private boolean isDefaultDuration(TGDuration duration){
+		return duration.getValue() == TGDuration.QUARTER
+			&& !duration.isDotted()
+			&& !duration.isDoubleDotted()
+			&& (duration.getDivision() == null || duration.getDivision().isEqual(TGDivisionType.NORMAL));
 	}
 
 	/** Duration of a beat in tick space, derived from its first note-bearing voice, rest beats included. */

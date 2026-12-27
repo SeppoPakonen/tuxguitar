@@ -26,7 +26,9 @@ public class TgsGrammar {
 		boolean needed = false;
 		for(int i = 0 ; i < value.length() && !needed ; i ++ ){
 			char c = value.charAt(i);
-			if(c == ',' || c == '"' || c == '\n' || c == '\r' || c == ' ' && (i == 0 || i == value.length() - 1)){
+			// '#' forces quoting as well: readers treat it as a comment marker
+			// outside quotes, so an unquoted "F#" would be truncated to "F"
+			if(c == ',' || c == '"' || c == '\n' || c == '\r' || c == '#' || c == ' ' && (i == 0 || i == value.length() - 1)){
 				needed = true;
 			}
 		}

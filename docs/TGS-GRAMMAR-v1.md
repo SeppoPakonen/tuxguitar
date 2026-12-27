@@ -153,10 +153,26 @@ differs from the sketch above in these concrete points:
 - Values consumed after `TgsGrammar.split()` must not be passed through another
   unquote/trim pass — split already resolves quoting, and trimming would eat
   meaningful whitespace inside values such as `"Lead "` or marker `"- "`.
+- Cells containing `#` are quoted by the writer (`#` is the comment marker);
+  the reader strips comments only OUTSIDE quoted cells, so values like `F#m`
+  survive intact.
+- Volta / alternate endings are the measure header part `alt:<bitmask>`
+  (int bitmask: bit N set = ending N+1 active), emitted only when != 0 and
+  restored via `TGMeasureHeader.setRepeatAlternative()` — the exact field
+  MusicXML `<ending>` barlines are generated from.
+- Song-level channel registry: one `chan:` line per channel BEFORE the track
+  blocks, in iteration order: `chan:<id>,<bank>,<prog>,<vol>,<pan>,"name"[,k=v]...`
+  where trailing `k=v` cells are channel parameters. It includes channels no
+  track references (orphans): GMChannelRouterConfigurator assigns MIDI channels
+  by walking the full channel list, so dropping orphans shifts every later
+  assignment. Track-level `chan/bank/prog/...` props remain for readability and
+  backward compatibility; the reader creates registry channels first (same
+  order/membership as the source song) and track props then only decorate them.
 
 Verified 2026-12-27: for the 13-song "01 Freshman" album (plus duplicates, 39 inputs),
 MusicXML exported directly from `.tg` and MusicXML exported after `.tg -> .tgs -> read`
-round-trip are byte-identical (`TgsBatchConverter -R`).
+round-trip are byte-identical (`TgsBatchConverter -R`). Full-bookbook run (446 songs)
+verified same day: see commit history for the diff-count trajectory (135 → 0 content diffs).
 
 ## 9. Round-trip test plan
 
