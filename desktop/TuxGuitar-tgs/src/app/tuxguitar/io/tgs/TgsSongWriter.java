@@ -13,6 +13,7 @@ import app.tuxguitar.io.base.TGSongWriter;
 import app.tuxguitar.io.base.TGSongWriterHandle;
 import app.tuxguitar.song.models.TGBeat;
 import app.tuxguitar.song.models.TGChannel;
+import app.tuxguitar.song.models.TGChannelParameter;
 import app.tuxguitar.song.models.TGColor;
 import app.tuxguitar.song.models.TGDivisionType;
 import app.tuxguitar.song.models.TGDuration;
@@ -99,6 +100,17 @@ public class TgsSongWriter implements TGSongWriter {
 		}
 	}
 
+	private TGChannel findChannelById(TGSong song, int channelId){
+		Iterator<TGChannel> it = song.getChannels();
+		while(it.hasNext()){
+			TGChannel channel = it.next();
+			if(channel.getChannelId() == channelId){
+				return channel;
+			}
+		}
+		return null;
+	}
+
 	private void writeTrack(TGSong song, TGTrack track, int index) throws IOException {
 		line("track" + index + ":");
 
@@ -120,7 +132,7 @@ public class TgsSongWriter implements TGSongWriter {
 		int channelId = track.getChannelId();
 		if(channelId >= 0){
 			appendPropRaw(props, "chan", String.valueOf(channelId));
-			TGChannel channel = channelId < song.countChannels() ? song.getChannel(channelId) : null;
+			TGChannel channel = findChannelById(song, channelId);
 			if(channel != null){
 				if(channel.getBank() != TGChannel.DEFAULT_BANK && channel.getBank() != TGChannel.DEFAULT_PERCUSSION_BANK){
 					appendPropRaw(props, "bank", String.valueOf(channel.getBank()));
@@ -133,6 +145,14 @@ public class TgsSongWriter implements TGSongWriter {
 				}
 				if(channel.getBalance() != TGChannel.DEFAULT_BALANCE){
 					appendPropRaw(props, "pan", String.valueOf(channel.getBalance()));
+				}
+				if(channel.getName() != null && !channel.getName().isEmpty()){
+					appendProp(props, "cname", channel.getName());
+				}
+				Iterator<TGChannelParameter> params = channel.getParameters();
+				while(params.hasNext()){
+					TGChannelParameter param = params.next();
+					appendPropRaw(props, "par", param.getKey() + "=" + param.getValue());
 				}
 			}
 		}
@@ -231,6 +251,12 @@ public class TgsSongWriter implements TGSongWriter {
 		if(measure.getTripletFeel() != TGMeasureHeader.TRIPLET_FEEL_NONE){
 			appendHeaderPart(header, "feel:t" + measure.getTripletFeel());
 		}
+		if(measure.getKeySignature() != TGMeasure.DEFAULT_KEY_SIGNATURE){
+			appendHeaderPart(header, "key:" + measure.getKeySignature());
+		}
+		if(measure.getClef() != TGMeasure.DEFAULT_CLEF){
+			appendHeaderPart(header, "clef:" + measure.getClef());
+		}
 
 		List<TGBeat> beats = measure.getBeats();
 		boolean hasContent = beats != null && !beats.isEmpty();
@@ -266,6 +292,13 @@ public class TgsSongWriter implements TGSongWriter {
 					if(rows.length() > 0){
 						rows.append("\n");
 					}
+					String eff = formatEffects(note.getEffect());
+					if(note.isTiedNote()){
+						eff = "-".equals(eff) ? "nt" : eff + ";nt";
+					}
+					if(note.getVelocity() != app.tuxguitar.song.models.TGVelocities.DEFAULT){
+						eff = "-".equals(eff) ? "v" + note.getVelocity() : eff + ";v" + note.getVelocity();
+					}
 					rows.append("    ")
 						.append(TgsGrammar.row(
 							formatPosition(ticks),
@@ -273,7 +306,7 @@ public class TgsSongWriter implements TGSongWriter {
 							note.getString() > 0 ? note.getString() : "-",
 							note.getValue(),
 							formatDuration(voice.getDuration()),
-							formatEffects(note.getEffect())
+							eff
 						));
 				}
 			}
@@ -299,6 +332,22 @@ public class TgsSongWriter implements TGSongWriter {
 							"-"
 						));
 				}
+			}
+			app.tuxguitar.song.models.TGText beatText = beat.getText();
+			if(beatText != null && !beatText.isEmpty()){
+				// beat-attached annotation text: dedicated row with voice -1, payload in eff cell
+				if(rows.length() > 0){
+					rows.append("\n");
+				}
+				rows.append("    ")
+					.append(TgsGrammar.row(
+						formatPosition(ticks),
+						-1,
+						"-",
+						"-",
+						"-",
+						"tx:" + beatText.getValue()
+					));
 			}
 			if(rows.length() > 0){
 				line("  notes" + b + "{beat,voice,string,value,dur,eff}:");
@@ -347,7 +396,8 @@ public class TgsSongWriter implements TGSongWriter {
 	private String formatPosition(long ticks){
 		long unit = TGDuration.QUARTER_TIME;
 		long whole = ticks / unit;
-		long frac = (ticks % unit) * 1000 / unit;
+		// round to nearest per-mille so the reader can reconstruct ticks exactly
+		long frac = ((ticks % unit) * 2000 + unit) / (unit * 2);
 		if(frac == 0){
 			return String.valueOf(whole);
 		}

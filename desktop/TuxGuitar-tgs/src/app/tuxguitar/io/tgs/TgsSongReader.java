@@ -15,6 +15,7 @@ import app.tuxguitar.song.factory.TGFactory;
 import app.tuxguitar.song.managers.TGSongManager;
 import app.tuxguitar.song.models.TGBeat;
 import app.tuxguitar.song.models.TGChannel;
+import app.tuxguitar.song.models.TGChannelParameter;
 import app.tuxguitar.song.models.TGDuration;
 import app.tuxguitar.song.models.TGMeasure;
 import app.tuxguitar.song.models.TGMeasureHeader;
@@ -49,6 +50,7 @@ public class TgsSongReader implements TGSongReader {
 		boolean rest; // true when both string and value cells are "-", a pure rest beat row
 		String durationText;
 		String effects;
+		String beatText; // non-null for the dedicated voice=-1 annotation row ("tx:" payload)
 	}
 
 	private static class MeasureData {
@@ -154,6 +156,10 @@ public class TgsSongReader implements TGSongReader {
 						row.value = "-".equals(cells.get(3)) ? 0 : TgsGrammar.parseInt(cells.get(3), 0);
 						row.durationText = cells.get(4);
 						row.effects = cells.size() > 5 ? cells.get(5) : "-";
+						if(row.effects.startsWith("tx:")){
+							// split() already resolved quoting; payload is everything after "tx:"
+							row.beatText = row.effects.substring(3);
+						}
 						currentBeatRows.add(row);
 					}
 					continue;
@@ -221,6 +227,9 @@ public class TgsSongReader implements TGSongReader {
 		}
 		List<TGMeasureHeader> headers = new ArrayList<TGMeasureHeader>();
 		long start = TGDuration.QUARTER_TIME;
+		// tempo is encoded sparsely (only when it changes): carry the last declared
+		// tempo forward so undeclared measures do not fall back to the 120 BPM default
+		TGTempo declaredTempo = null;
 		for(int m = 1 ; m <= headerCount ; m ++ ){
 			TGMeasureHeader header = factory.newHeader();
 			header.setNumber(m);
@@ -231,6 +240,11 @@ public class TgsSongReader implements TGSongReader {
 			MeasureData md = findFirstByNumber(tracks, m);
 			if(md != null){
 				applyHeaderParts(factory, header, md.headerParts);
+			}
+			if(md != null && hasTempoPart(md.headerParts)){
+				declaredTempo = header.getTempo();
+			}else if(declaredTempo != null){
+				header.getTempo().copyFrom(declaredTempo);
 			}
 			start += header.getLength();
 		}
@@ -247,11 +261,22 @@ public class TgsSongReader implements TGSongReader {
 				TGMeasure measure = factory.newMeasure(headers.get(m - 1));
 				MeasureData md = findByNumber(td, m);
 				if(md != null){
+					applyKeySignature(measure, md.headerParts);
 					fillBeats(factory, measure, md);
 				}
 				track.addMeasure(measure);
 			}
 			applyStrings(factory, track, td.strParts);
+		}
+	}
+
+	private void applyKeySignature(TGMeasure measure, List<String> parts){
+		for(String part : parts){
+			if(part.startsWith("key:")){
+				measure.setKeySignature(TgsGrammar.parseInt(part.substring(4), TGMeasure.DEFAULT_KEY_SIGNATURE));
+			}else if(part.startsWith("clef:")){
+				measure.setClef(TgsGrammar.parseInt(part.substring(5), TGMeasure.DEFAULT_CLEF));
+			}
 		}
 	}
 
@@ -274,6 +299,15 @@ public class TgsSongReader implements TGSongReader {
 		return null;
 	}
 
+	private boolean hasTempoPart(List<String> parts){
+		for(String part : parts){
+			if(part.startsWith("tempo:")){
+				return true;
+			}
+		}
+		return false;
+	}
+
 	private void applyHeaderParts(TGFactory factory, TGMeasureHeader header, List<String> parts){
 		for(String part : parts){
 			if(part.startsWith("time:")){
@@ -282,8 +316,9 @@ public class TgsSongReader implements TGSongReader {
 				ts.setNumerator(TgsGrammar.parseInt(xy[0], 4));
 				ts.getDenominator().setValue(TgsGrammar.parseInt(xy.length > 1 ? xy[1] : "4", 4));
 			}else if(part.startsWith("tempo:")){
-				TGTempo tempo = header.getTempo();
-				tempo.setValueBase(TgsGrammar.parseInt(part.substring(6), 500000), 1, false);
+				// written value is microseconds per quarter (TGTempo.getInUSQ); convert back
+				TGTempo parsed = TGTempo.fromUSQ(factory, TgsGrammar.parseInt(part.substring(6), 500000));
+				header.getTempo().copyFrom(parsed);
 			}else if(part.startsWith("marker:")){
 				TGMarker marker = header.getMarker();
 				if(marker == null){
@@ -323,20 +358,21 @@ public class TgsSongReader implements TGSongReader {
 				if(val.length() == 6){
 					TGColorHolder.apply(track, val);
 				}
-			}else if(key.equals("drums") || key.equals("bank") || key.equals("prog") || key.equals("vol") || key.equals("pan")){
+			}else if(key.equals("drums") || key.equals("bank") || key.equals("prog") || key.equals("vol") || key.equals("pan") || key.equals("cname") || key.equals("par")){
 				hasChannelValues = true;
 			}
 			// frets: informational (derived from content); ignored on load
 		}
 		if(hasChannelValues){
 			int channelId = track.getChannelId();
-			while(song.countChannels() <= channelId){
-				TGChannel channel = factory.newChannel();
-				channel.setChannelId(song.countChannels());
+			TGChannel channel = findChannelById(song, channelId);
+			if(channel == null && channelId >= 0){
+				// create the channel carrying exactly this id; ids must survive round-trips
+				channel = factory.newChannel();
+				channel.setChannelId(channelId);
 				song.addChannel(channel);
 			}
-			if(channelId >= 0 && channelId < song.countChannels()){
-				TGChannel channel = song.getChannel(channelId);
+			if(channel != null){
 				for(String part : parts){
 					int colon = part.indexOf(':');
 					if(colon < 0){
@@ -354,11 +390,35 @@ public class TgsSongReader implements TGSongReader {
 						channel.setVolume((short)TgsGrammar.parseInt(unquote(val), TGChannel.DEFAULT_VOLUME));
 					}else if(key.equals("pan")){
 						channel.setBalance((short)TgsGrammar.parseInt(unquote(val), TGChannel.DEFAULT_BALANCE));
+					}else if(key.equals("cname")){
+						channel.setName(unquote(val));
+					}else if(key.equals("par")){
+						String pv = unquote(val);
+						int eq = pv.indexOf('=');
+						if(eq > 0){
+							TGChannelParameter param = factory.newChannelParameter();
+							param.setKey(pv.substring(0, eq));
+							param.setValue(pv.substring(eq + 1));
+							channel.addParameter(param);
+						}
 					}
 				}
-				channel.setName(new TGSongManager(factory).createChannelNameFromProgram(song, channel));
+				if(channel.getName() == null || channel.getName().isEmpty()){
+					channel.setName(new TGSongManager(factory).createChannelNameFromProgram(song, channel));
+				}
 			}
 		}
+	}
+
+	private TGChannel findChannelById(TGSong song, int channelId){
+		java.util.Iterator<TGChannel> it = song.getChannels();
+		while(it.hasNext()){
+			TGChannel channel = it.next();
+			if(channel.getChannelId() == channelId){
+				return channel;
+			}
+		}
+		return null;
 	}
 
 	private static class TGColorHolder {
@@ -401,14 +461,24 @@ public class TgsSongReader implements TGSongReader {
 	}
 
 	private void fillBeats(TGFactory factory, TGMeasure measure, MeasureData md){
+		long measureStart = measure.getHeader() != null ? measure.getHeader().getStart() : 0;
 		for(int b = 0 ; b < md.beatRows.size() ; b ++ ){
 			List<NoteRow> rows = md.beatRows.get(b);
 			if(rows.isEmpty()){
 				continue;
 			}
 			TGBeat beat = factory.newBeat();
+			// restore the legacy beat start (absolute ticks) from the written position;
+			// precise starts are recomputed later by TGSongManager.updatePreciseStart
+			beat.setStart(measureStart + parseBeatTicks(rows.get(0).beatPosition));
 			measure.addBeat(beat);
 			for(NoteRow row : rows){
+				if(row.beatText != null){
+					app.tuxguitar.song.models.TGText text = factory.newText();
+					text.setValue(row.beatText);
+					beat.setText(text);
+					continue;
+				}
 				int voiceIndex = Math.min(Math.max(row.voice, 0), TGBeat.MAX_VOICES - 1);
 				app.tuxguitar.song.models.TGVoice voice = beat.getVoice(voiceIndex);
 				if(voice == null){
@@ -416,7 +486,11 @@ public class TgsSongReader implements TGSongReader {
 				}
 				parseDuration(row.durationText, voice.getDuration());
 				if(row.rest){
-					continue; // rest beat: duration set, no note added
+					// rest placeholder: the voice is intentionally present without notes.
+					// Without clearing the cached empty flag, TGSongManager.updatePreciseStart
+					// would treat the whole beat as removable ("empty beat?!") and drop it.
+					voice.setEmpty(false);
+					continue;
 				}
 				TGNote note = factory.newNote();
 				note.setValue(row.value);
@@ -424,9 +498,50 @@ public class TgsSongReader implements TGSongReader {
 					note.setString(row.string);
 				}
 				parseEffects(row.effects, note.getEffect(), factory);
+				if(row.effects != null){
+					for(String code : row.effects.split(";")){
+						if(code.equals("nt")){
+							note.setTiedNote(true);
+						}else if(isVelocityCode(code)){
+							note.setVelocity(Integer.parseInt(code.substring(1)));
+						}
+					}
+				}
 				voice.addNote(note);
 			}
 		}
+	}
+
+	/** Velocity code "v<N>" (only emitted when velocity differs from the default). */
+	private boolean isVelocityCode(String code){
+		if(code == null || code.length() < 2 || code.charAt(0) != 'v'){
+			return false;
+		}
+		for(int i = 1 ; i < code.length() ; i ++){
+			if(!Character.isDigit(code.charAt(i))){
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/** Beat position in ticks; fraction is per-mille of a quarter (see writer formatPosition). */
+	private long parseBeatTicks(String text){
+		if(text == null || text.length() == 0 || text.equals("-")){
+			return 0;
+		}
+		int dot = text.indexOf('.');
+		if(dot < 0){
+			return TgsGrammar.parseInt(text, 0) * TGDuration.QUARTER_TIME;
+		}
+		long whole = TgsGrammar.parseInt(text.substring(0, dot), 0);
+		String fracText = text.substring(dot + 1);
+		long frac = TgsGrammar.parseInt(fracText, 0);
+		for(int i = fracText.length() ; i < 3 ; i ++){
+			frac *= 10;
+		}
+		// round (not truncate): the writer's per-mille fraction can lose up to half a tick
+		return whole * TGDuration.QUARTER_TIME + (TGDuration.QUARTER_TIME * frac + 500) / 1000;
 	}
 
 	private void parseDuration(String text, TGDuration duration){

@@ -121,6 +121,31 @@ Typed rows, one key each, only emitted when different from inherited state:
 3. No reordering across saves unless the user reordered entities in-app.
 4. Defaults omitted; adding a field with default value writes nothing.
 
+## 8a. Implementation notes (current reader/writer deviations)
+
+The reference implementation (`desktop/TuxGuitar-tgs`, `TgsSongWriter`/`TgsSongReader`)
+differs from the sketch above in these concrete points:
+
+- Measure header parts are comma-joined onto the `meas<n>:` line itself (no separate
+  `hdr{n}` rows): `time:`, `tempo:<USQ>`, `rep:o`, `rep:c<n>`, `marker:`, `feel:t<n>`,
+  `key:<circle-of-fifths int>`, `clef:<int>` (TGMeasure clef constants, e.g. 2 = bass;
+  emitted only when != treble default).
+- Tempo values are microseconds-per-quarter (`TGTempo.getInUSQ()`), emitted sparsely;
+  the reader carries the last declared tempo forward to measures without one.
+- Note-row position cell is decimal quarters from the measure start, fraction digits
+  per-mille of a quarter (rounded, not truncated).
+- Velocity rides in the `eff` cell as `v<n>` (MIDI velocity int), emitted only when
+  != `TGVelocities.DEFAULT`.
+- Beat annotation text (`TGBeat.getText()`) is a dedicated row inside the notes block:
+  `<pos>,-1,-,-,-,tx:<text>`; the CSV quoting rules apply to the payload.
+- Pure-rest beats are single rows with `-` string/value cells carrying the duration
+  (as specified in §2); the reader marks such voices non-empty so that downstream
+  normalization (`updatePreciseStart`) does not discard the beat.
+
+Verified 2026-12-27: for the 13-song "01 Freshman" album (plus duplicates, 39 inputs),
+MusicXML exported directly from `.tg` and MusicXML exported after `.tg -> .tgs -> read`
+round-trip are byte-identical (`TgsBatchConverter -R`).
+
 ## 9. Round-trip test plan
 
 - Golden fixtures: his band's `.tg` songbook converted twice (.tg -> .tgs -> .tg') and
