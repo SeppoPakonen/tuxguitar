@@ -41,6 +41,7 @@ import app.tuxguitar.song.models.TGVoice;
 import app.tuxguitar.ui.UIApplication;
 import app.tuxguitar.util.TGContext;
 import app.tuxguitar.util.TGSynchronizer;
+import app.tuxguitar.util.error.TGErrorHandler;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -101,6 +102,7 @@ public class MCPTools {
 		registerTrackEditing();
 		registerNoteEditing();
 		registerLyrics();
+		registerMusicXml();
 	}
 
 	public static void init(TGContext ctx) {
@@ -782,6 +784,153 @@ public class MCPTools {
 					return modifyLyrics("remove", args);
 				}
 			}));
+	}
+
+	// ---------------------------------------------------------------- musicxml
+
+	private static void registerMusicXml() {
+		TOOLS.add(new ToolDef("export_measures_musicxml",
+			"Export one track's measures as MusicXML (score-partwise) text. Defaults to the full measure range of the track; "
+				+ "measure numbers in the output are preserved so the same document can be edited and fed back through "
+				+ "replace_measures_from_musicxml. Contains notes, durations, chords, ties, fret/string notation and velocities.",
+			new SchemaBuilder()
+				.integer("track", "track number")
+				.optionalInteger("measureFrom", "first measure number to include (default 1)")
+				.optionalInteger("measureTo", "last measure number to include (default: the track's highest measure)")
+				.build(), true, new Handler(){
+				public Object call(Map<String, Object> args) throws Exception {
+					int trackNumber = intArg(args, "track");
+					Integer from = optIntArg(args, "measureFrom");
+					Integer to = optIntArg(args, "measureTo");
+					TGTrack track = trackByNumber(trackNumber);
+					int maxMeasure = 0;
+					Iterator<TGMeasure> measures = track.getMeasures();
+					while(measures.hasNext()){
+						TGMeasure measure = measures.next();
+						if(measure.getHeader() != null && measure.getHeader().getNumber() > maxMeasure){
+							maxMeasure = measure.getHeader().getNumber();
+						}
+					}
+					if(maxMeasure == 0){
+						throw new IllegalArgumentException("track " + trackNumber + " has no measures");
+					}
+					if(from == null){
+						from = Integer.valueOf(1);
+					}
+					if(to == null){
+						to = Integer.valueOf(maxMeasure);
+					}
+					checkRange("measureFrom", from.intValue(), 1, maxMeasure);
+					checkRange("measureTo", to.intValue(), from.intValue(), maxMeasure);
+					return MusicXmlExport.exportPart(song(), track, from.intValue(), to.intValue());
+				}
+			}));
+
+		TOOLS.add(new ToolDef("replace_measures_from_musicxml",
+			"Replace the note content of existing measures with a MusicXML document (usually one previously returned by "
+				+ "export_measures_musicxml). Every <measure number=N> whose N exists on the track is replaced wholesale; "
+				+ "the whole operation is a single undoable step. Imported: notes, rests, durations (type/dots/triplets), "
+				+ "chords, ties, fret/string positions, velocities; pitches without fret data are mapped onto the track's "
+				+ "tunings. NOT imported (kept as-is): lyrics, tempo, markers, repeats, key/time/clef state, articulations "
+				+ "and other effects. Only voice 1 per measure is supported.",
+			new SchemaBuilder()
+				.integer("track", "track number")
+				.string("musicxml", "full MusicXML document text with exactly one part")
+				.build(), true, new Handler(){
+				public Object call(Map<String, Object> args) throws Exception {
+					int trackNumber = intArg(args, "track");
+					String xml = strArg(args, "musicxml");
+					TGTrack track = trackByNumber(trackNumber);
+					List<MusicXmlImporter.ParsedMeasure> parsed = MusicXmlImporter.parse(xml);
+					// fail fast on unknown measures before touching anything
+					for(MusicXmlImporter.ParsedMeasure parsedMeasure : parsed){
+						measureByNumber(track, parsedMeasure.number);
+					}
+					List<String> warnings = tieBoundaryWarnings(track, parsed);
+					final List<String> errors = new ArrayList<String>();
+					TGMCPReplaceMeasuresAction.install(context);
+					TGActionProcessor processor = new TGActionProcessor(context, TGMCPReplaceMeasuresAction.NAME);
+					processor.setAttribute(TGDocumentContextAttributes.ATTRIBUTE_TRACK, track);
+					processor.setAttribute(TGMCPReplaceMeasuresAction.ATTRIBUTE_MEASURES, parsed);
+					processor.setAttribute(TGMCPReplaceMeasuresAction.ATTRIBUTE_ERRORS, errors);
+					final Throwable[] caught = new Throwable[1];
+					processor.setErrorHandler(new TGErrorHandler(){
+						public void handleError(Throwable throwable){
+							caught[0] = throwable;
+						}
+					});
+					processor.processOnCurrentThread();
+					if(caught[0] != null){
+						throw new Exception(rootMessage(caught[0]), caught[0]);
+					}
+					if(errors.size() > 0){
+						StringBuilder sb = new StringBuilder("replacement aborted, nothing changed:");
+						for(String error : errors){
+							sb.append("\n- ").append(error);
+						}
+						throw new IllegalArgumentException(sb.toString());
+					}
+					List<Integer> numbers = new ArrayList<Integer>();
+					for(MusicXmlImporter.ParsedMeasure parsedMeasure : parsed){
+						numbers.add(Integer.valueOf(parsedMeasure.number));
+					}
+					Map<String, Object> result = new LinkedHashMap<String, Object>();
+					result.put("ok", true);
+					result.put("track", trackNumber);
+					result.put("replacedMeasures", numbers);
+					result.put("warnings", warnings);
+					result.put("note", "lyrics, tempo, markers and effects were not part of the import; existing track lyrics keep their alignment");
+					return result;
+				}
+			}));
+	}
+
+	/** Notes tied across the edge of the replaced range keep their flag but the neighbouring measure was not touched. */
+	private static List<String> tieBoundaryWarnings(TGTrack track, List<MusicXmlImporter.ParsedMeasure> parsed) {
+		List<String> warnings = new ArrayList<String>();
+		List<Integer> numbers = new ArrayList<Integer>();
+		for(MusicXmlImporter.ParsedMeasure parsedMeasure : parsed){
+			numbers.add(Integer.valueOf(parsedMeasure.number));
+		}
+		MusicXmlImporter.ParsedMeasure first = null;
+		MusicXmlImporter.ParsedMeasure last = null;
+		for(MusicXmlImporter.ParsedMeasure parsedMeasure : parsed){
+			if(first == null || parsedMeasure.number < first.number){
+				first = parsedMeasure;
+			}
+			if(last == null || parsedMeasure.number > last.number){
+				last = parsedMeasure;
+			}
+		}
+		boolean firstHasStop = false;
+		boolean lastHasStart = false;
+		for(MusicXmlImporter.ParsedBeat beat : first.beats){
+			for(MusicXmlImporter.ParsedVoice voice : beat.voices.values()){
+				for(MusicXmlImporter.ParsedSlot slot : voice.slots){
+					if(slot.tieStop){
+						firstHasStop = true;
+					}
+				}
+			}
+		}
+		for(MusicXmlImporter.ParsedBeat beat : last.beats){
+			for(MusicXmlImporter.ParsedVoice voice : beat.voices.values()){
+				for(MusicXmlImporter.ParsedSlot slot : voice.slots){
+					if(slot.tieStart){
+						lastHasStart = true;
+					}
+				}
+			}
+		}
+		if(firstHasStop && !numbers.contains(Integer.valueOf(first.number - 1))){
+			warnings.add("measure " + first.number + " starts with a tied note but measure " + (first.number - 1)
+				+ " was not replaced; the tie source may no longer match");
+		}
+		if(lastHasStart && !numbers.contains(Integer.valueOf(last.number + 1))){
+			warnings.add("measure " + last.number + " ends with a tie start but measure " + (last.number + 1)
+				+ " was not replaced; check the continuation manually");
+		}
+		return warnings;
 	}
 
 	// ---------------------------------------------------------------- lyrics plumbing

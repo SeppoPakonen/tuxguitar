@@ -75,6 +75,42 @@ Editing (undoable, via actions):
   0-based token indices (this is the "weak lyric-to-note mapping" fix: agents address
   syllables positionally instead of guessing note alignment)
 
+## MusicXML round trip (milestone 2)
+
+The core agent workflow - read a bar, edit it, send it back - is covered by two tools:
+
+- `export_measures_musicxml(track, measureFrom?, measureTo?)` - runs the regular
+  MusicXMLWriter over the song, then filters the document down to one part
+  (`P<trackNumber>`) and the requested measure range. Original measure numbers are
+  preserved so the same document feeds straight back into the replace tool. A
+  `<divisions>` element is guaranteed on the first remaining measure (the writer only
+  emits it inside measure 1).
+- `replace_measures_from_musicxml(track, musicxml)` - parses the document (exactly one
+  part expected) and replaces every `<measure number=N>` that exists on the track.
+  The whole operation is ONE atomic undoable step: it runs as a lazily registered
+  first-class action (`action.mcp.replace-measures`) wired into the app's update and
+  undoable-controller maps, with per-measure before/after snapshots
+  (`TGUndoableMeasureGeneric`). All validation happens before any mutation; failures
+  come back as an actionable list and leave the model untouched.
+
+What the import understands: notes, rests, durations from `<type>` + dots +
+`<time-modification>` (triplets included), chords, ties (`tie start/stop` -> the
+receiver's `tiedNote` flag; TG derives ties from adjacency), technical fret/string
+positions (exact - no re-allocation when present), velocities via the note
+`dynamics` attribute, and absolute pitch as a fallback source for string+fret on
+foreign files without tab notation. The two-staff duplication our writer emits is
+merged per (tick, voice) with the tablature pass winning, since it carries explicit
+fret/string data.
+
+Known v1 limits (also stated in the tool description):
+- one voice per measure; multi-voice input is rejected with an error, not flattened
+- NOT imported (existing track state is kept): lyrics, tempo, markers, repeats,
+  key/time/clef attributes, articulations, bends, harmonics and other effects -
+  replacing measures therefore resets effects inside the replaced range
+- measures must already exist on the track (numbers outside the track's range are
+  rejected); inserting/removing measures stays a GUI/milestone-3 concern
+- ties crossing the edge of the replaced range produce warnings, not fixes
+
 Error contract: tools never break the protocol; failures come back as
 `{isError:true, content:[{type:"text", text:"..."}]}` with actionable messages
 (available tools/numbers/ranges listed inline).
@@ -90,12 +126,21 @@ Error contract: tools never break the protocol; failures come back as
 - Lyric edits rebuild the whole space-separated token string and commit via
   `action.track.set-lyric`; whitespace layout inside the raw string is normalized to
   single spaces (inherent to TGLyric's model, same as the GUI editor's behavior).
+- Milestone 2 added a provided-scope dependency on `tuxguitar-musicxml` (reuse of
+  MusicXMLWriter for export; the reader is hand-rolled DOM code in the mcp module,
+  zero new third-party dependencies).
+- Measure replacement constructs beats the same way the GP importers do (factory
+  beats with cumulative starts, `voice.addNote`, direct `measure.addBeat`) but sets
+  `preciseStart` manually: `updateBeatsPreciseStart()` DELETES beats whose voices are
+  all empty, which would collapse any measure beginning with a rest. Per-voice
+  duration sums are validated against `header.getLength()` before anything mutates.
 
 ## Roadmap
 
-- Milestone 2: partial MusicXML READER (the repo currently has writers only) +
-  `export_measures_musicxml` / `replace_measures_from_musicxml` tools - the
-  "read a bar, edit it, send it back" workflow. Scope: the partwise subset our own
-  writer serializes (notes/durations/frets/ties/lyrics/time/key within a measure range).
-- Milestone 3: note add/delete/chords, tempo & marker editing, file open/save/export
-  tools, tuplet durations, hardening + resource-bundle menu label.
+- Milestone 2: DONE - partial MusicXML reader + `export_measures_musicxml` /
+  `replace_measures_from_musicxml` (see above).
+- Milestone 3: multi-voice measure layering on import, effect import (bends,
+  harmonics, articulations, tremolo/picking), lyric alignment across replaced
+  ranges, note add/delete/chord tools, tempo & marker editing, file open/save/export
+  tools, tuplet durations in `set_note_duration`, hardening + resource-bundle menu
+  label.
