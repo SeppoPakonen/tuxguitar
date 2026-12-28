@@ -89,7 +89,18 @@ public final class TGAutoQCEngine {
 		classify.neuralMaxProb = neural.maxProb;
 		classify.neuralSuggestion = neural.category;
 		if (!neural.available) {
+			classify.neuralLoadProblem = neural.loadProblem;
 			return;
+		}
+		if (!neural.filled.isEmpty()) {
+			StringBuilder sb = new StringBuilder();
+			for (String f : neural.filled) {
+				if (sb.length() > 0) {
+					sb.append(',');
+				}
+				sb.append(f);
+			}
+			classify.neuralFilled = sb.toString();
 		}
 		String p = String.format(java.util.Locale.US, "%.2f",
 			Double.valueOf(neural.maxProb));

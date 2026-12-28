@@ -51,12 +51,16 @@ public final class TGNeuralGenre {
 		public double maxProb;
 		/** Enum home for the label, or null when the category has no TGCategory yet. */
 		public TGCategory category;
+		/** Features the live song view omitted and the p50 filler stood in for
+		 *  (mirrors export_matrix.py's imputation policy exactly). */
+		public List<String> filled = new ArrayList<String>();
 	}
 
 	private static volatile boolean attempted;
 	private static List<String> vocab = new ArrayList<String>();
 	private static String[] featNames = new String[0];
 	private static double[] lo = new double[0];
+	private static double[] mid = new double[0];
 	private static double[] span = new double[0];
 	private static Net net;
 	private static String problem;
@@ -71,6 +75,7 @@ public final class TGNeuralGenre {
 		vocab = new ArrayList<String>();
 		featNames = new String[0];
 		lo = new double[0];
+		mid = new double[0];
 		span = new double[0];
 		net = null;
 		problem = null;
@@ -95,13 +100,20 @@ public final class TGNeuralGenre {
 			if (raw == null && richness != null) {
 				raw = richness.get(featNames[f]);
 			}
+			double value;
 			if (raw == null || raw.isInfinite() || raw.isNaN()) {
-				s.loadProblem = "missing feature: " + featNames[f];
-				return s;
+				// The live view omits e.g. lyricVocabularyRatio on instrumental
+				// songs and drumVarietyRatio without an 8+ bar kit; training rows
+				// got export_matrix.py's p50 imputation for exactly these cases,
+				// so mirror it instead of refusing the whole inference.
+				value = mid[f];
+				s.filled.add(featNames[f]);
+			} else {
+				value = raw.doubleValue();
 			}
 			double v;
 			if (span[f] > 1e-9) {
-				v = (raw.doubleValue() - lo[f]) / span[f];
+				v = (value - lo[f]) / span[f];
 				if (v < 0) {
 					v = 0;
 				}
@@ -161,6 +173,7 @@ public final class TGNeuralGenre {
 			List<String> scalerLines = readText("scaler_norm.tsv");
 			List<String> names = new ArrayList<String>();
 			List<Double> lows = new ArrayList<Double>();
+			List<Double> mids = new ArrayList<Double>();
 			List<Double> spans = new ArrayList<Double>();
 			for (String line : scalerLines) {
 				if (line.trim().isEmpty()) {
@@ -169,6 +182,7 @@ public final class TGNeuralGenre {
 				String[] parts = line.split("\t");
 				names.add(parts[0].trim());
 				lows.add(Double.valueOf(parseOr(parts[1], 0)));
+				mids.add(Double.valueOf(parseOr(parts.length > 2 ? parts[2] : "0", 0)));
 				spans.add(Double.valueOf(parseOr(parts[3], 0) - parseOr(parts[1], 0)));
 			}
 			if (names.isEmpty()) {
@@ -176,9 +190,11 @@ public final class TGNeuralGenre {
 			}
 			featNames = names.toArray(new String[0]);
 			lo = new double[featNames.length];
+			mid = new double[featNames.length];
 			span = new double[featNames.length];
 			for (int i = 0; i < featNames.length; i++) {
 				lo[i] = lows.get(i).doubleValue();
+				mid[i] = mids.get(i).doubleValue();
 				span[i] = spans.get(i).doubleValue();
 			}
 			net = ModelIO.load(modelFile("genre_model.txt"));

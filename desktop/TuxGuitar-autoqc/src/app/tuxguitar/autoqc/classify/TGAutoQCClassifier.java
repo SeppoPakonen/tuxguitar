@@ -50,6 +50,8 @@ public final class TGAutoQCClassifier {
 		public TGCategory ruleCategory;
 		/** Neural layer state (engine fills these after classify()). */
 		public boolean neuralAvailable;
+		/** Why the neural layer is unavailable (load failure detail), null when healthy. */
+		public String neuralLoadProblem;
 		/** Training-vocabulary label of the neural argmax (null when unavailable). */
 		public String neuralLabel;
 		public double neuralMaxProb;
@@ -57,6 +59,8 @@ public final class TGAutoQCClassifier {
 		public TGCategory neuralSuggestion;
 		/** True when the neural posterior cleared the lead gate and overrode the rules. */
 		public boolean neuralLed;
+		/** Features p50-imputed because the live view omitted them (empty when none). */
+		public String neuralFilled;
 	}
 
 	private TGAutoQCClassifier() {

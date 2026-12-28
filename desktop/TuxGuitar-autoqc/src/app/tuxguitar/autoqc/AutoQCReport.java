@@ -100,6 +100,8 @@ public class AutoQCReport {
 		// the 0.6 gate and owns the category above.
 		Map<String, Object> neural = new LinkedHashMap<String, Object>();
 		neural.put("available", Boolean.valueOf(classify.neuralAvailable));
+		neural.put("problem", classify.neuralLoadProblem);
+		neural.put("filled", classify.neuralFilled);
 		neural.put("label", classify.neuralLabel);
 		neural.put("maxProb", Double.valueOf(classify.neuralMaxProb));
 		neural.put("led", Boolean.valueOf(classify.neuralLed));
