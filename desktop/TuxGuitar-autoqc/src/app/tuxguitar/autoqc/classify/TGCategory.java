@@ -14,6 +14,10 @@ public enum TGCategory {
 	BASS_LESSON("bass lesson"),
 	DRUMS_LESSON("drums lesson"),
 	PIANO_LESSON("piano lesson"),
+	COUNTRY("country"),
+	ELECTRONIC("electronic"),
+	GAME_CINEMATIC("game/cinematic"),
+	INSTRUMENTAL_SCORE("instrumental score"),
 	OTHER("other/unsorted");
 
 	private final String label;
