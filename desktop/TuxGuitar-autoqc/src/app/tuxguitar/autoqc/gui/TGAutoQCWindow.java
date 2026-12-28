@@ -76,6 +76,7 @@ public class TGAutoQCWindow implements TGEventListener {
 	private UIDropDownSelect<String> categorySelect;
 	private UITextField categoryCustomField;
 	private UILabel confidenceLabel;
+	private UILabel neuralLabel;
 	private UILabel richnessLabel;
 	private UIReadOnlyTextBox rationaleBox;
 	private UIReadOnlyTextBox findingsBox;
@@ -231,15 +232,19 @@ public class TGAutoQCWindow implements TGEventListener {
 		this.confidenceLabel = uiFactory.createLabel(content);
 		layout.set(this.confidenceLabel, 2, 1, UITableLayout.ALIGN_LEFT, UITableLayout.ALIGN_TOP, true, false, 1, 3);
 
+		// dedicated neural-layer line: posterior, lead/suggest state, imputed features
+		this.neuralLabel = uiFactory.createLabel(content);
+		layout.set(this.neuralLabel, 3, 1, UITableLayout.ALIGN_LEFT, UITableLayout.ALIGN_TOP, true, false, 1, 3);
+
 		this.richnessLabel = uiFactory.createLabel(content);
-		layout.set(this.richnessLabel, 3, 1, UITableLayout.ALIGN_LEFT, UITableLayout.ALIGN_TOP, true, false, 1, 3);
+		layout.set(this.richnessLabel, 4, 1, UITableLayout.ALIGN_LEFT, UITableLayout.ALIGN_TOP, true, false, 1, 3);
 
 		this.rationaleTitleLabel = uiFactory.createLabel(content);
-		layout.set(this.rationaleTitleLabel, 4, 1, UITableLayout.ALIGN_LEFT, UITableLayout.ALIGN_TOP, false, false);
+		layout.set(this.rationaleTitleLabel, 5, 1, UITableLayout.ALIGN_LEFT, UITableLayout.ALIGN_TOP, false, false);
 
 		// read-only text box wraps automatically (SWT WRAP) and scrolls vertically
 		this.rationaleBox = uiFactory.createReadOnlyTextBox(content, true, false);
-		layout.set(this.rationaleBox, 5, 1, UITableLayout.ALIGN_FILL, UITableLayout.ALIGN_TOP, true, true, 1, 3);
+		layout.set(this.rationaleBox, 6, 1, UITableLayout.ALIGN_FILL, UITableLayout.ALIGN_TOP, true, true, 1, 3);
 	}
 
 	private void populateCategoryItems(String selectedValue) {
@@ -311,6 +316,8 @@ public class TGAutoQCWindow implements TGEventListener {
 				+ "  " + TuxGuitar.getProperty("autoqc.genre.degraded"));
 		}
 
+		this.neuralLabel.setText(neuralText(classify));
+
 		Map<String, Double> richness = TGRichnessMetrics.dimensions(report.getView());
 		this.richnessLabel.setText(TuxGuitar.getProperty("autoqc.richness") + ": "
 			+ Math.round(TGRichnessMetrics.compositeIndex(richness)) + "/100"
@@ -354,10 +361,40 @@ public class TGAutoQCWindow implements TGEventListener {
 		this.categoryCustomField.setEnabled(false);
 		this.categoryCustomField.setText("");
 		this.confidenceLabel.setText("");
+		this.neuralLabel.setText("");
 		this.richnessLabel.setText("");
 		this.rationaleBox.setText("");
 		this.findingsBox.setText(note);
 		this.dialog.layout();
+	}
+
+	/** One-line neural-layer state: posterior, lead/suggest verdict, imputations. */
+	private String neuralText(Result classify) {
+		StringBuilder sb = new StringBuilder();
+		sb.append(TuxGuitar.getProperty("autoqc.neural")).append(": ");
+		if(!classify.neuralAvailable){
+			sb.append(TuxGuitar.getProperty("autoqc.neural.unavailable"));
+			if(classify.neuralLoadProblem != null){
+				sb.append(" (").append(classify.neuralLoadProblem).append(')');
+			}
+			return sb.toString();
+		}
+		sb.append(classify.neuralLabel);
+		sb.append(" p=").append(Math.round(classify.neuralMaxProb * 100) / 100.0);
+		TGCategory rulesPick = classify.ruleCategory != null ? classify.ruleCategory : classify.category;
+		if(classify.neuralLed){
+			sb.append(" - ").append(TuxGuitar.getProperty("autoqc.neural.leads"));
+			sb.append(" (").append(TuxGuitar.getProperty("autoqc.neural.rules"))
+				.append(": ").append(rulesPick.getLabel()).append(')');
+		}else{
+			sb.append(" - ").append(TuxGuitar.getProperty("autoqc.neural.suggests"));
+			sb.append(" (").append(rulesPick.getLabel()).append(')');
+		}
+		if(classify.neuralFilled != null && classify.neuralFilled.length() > 0){
+			sb.append("  [").append(TuxGuitar.getProperty("autoqc.neural.filled"))
+				.append(": ").append(classify.neuralFilled).append(']');
+		}
+		return sb.toString();
 	}
 
 	// ---------------------------------------------------------------- auto refresh
@@ -469,6 +506,11 @@ public class TGAutoQCWindow implements TGEventListener {
 			String selectedCategory = this.categorySelect != null ? this.categorySelect.getSelectedValue() : null;
 			this.populateCategoryItems(selectedCategory);
 			this.autoRefreshCheck.setText(TuxGuitar.getProperty("autoqc.auto-refresh"));
+			if(this.lastReport != null){
+				// language changed - rebuild every dynamic line incl. the neural panel
+				this.render(this.lastReport);
+				return;
+			}
 			if(layout){
 				this.dialog.layout();
 			}
