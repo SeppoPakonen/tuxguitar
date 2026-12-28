@@ -46,6 +46,17 @@ public final class TGAutoQCClassifier {
 		public Map<String, Double> signals = new LinkedHashMap<String, Double>();
 		public boolean drumsOnly;
 		public boolean singleInstrument;
+		/** Genre the deterministic rules picked BEFORE any neural override (always set by the engine). */
+		public TGCategory ruleCategory;
+		/** Neural layer state (engine fills these after classify()). */
+		public boolean neuralAvailable;
+		/** Training-vocabulary label of the neural argmax (null when unavailable). */
+		public String neuralLabel;
+		public double neuralMaxProb;
+		/** Enum home for neuralLabel, or null when the label has no TGCategory yet. */
+		public TGCategory neuralSuggestion;
+		/** True when the neural posterior cleared the lead gate and overrode the rules. */
+		public boolean neuralLed;
 	}
 
 	private TGAutoQCClassifier() {

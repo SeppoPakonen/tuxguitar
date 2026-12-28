@@ -42,6 +42,7 @@ public final class TGAutoQCEngine {
 		TGQCSongView view = new TGQCSongView(song, sourceHint);
 		report.setView(view);
 		Result classify = TGAutoQCClassifier.classify(view);
+		applyNeuralLayer(classify, view);
 		report.setClassify(classify);
 
 		List<TGCheckResult> checks = new ArrayList<TGCheckResult>();
@@ -66,5 +67,46 @@ public final class TGAutoQCEngine {
 		report.setScore(Math.max(0, Math.min(100, score)));
 		report.setDurationMs(System.currentTimeMillis() - start);
 		return report;
+	}
+
+	/**
+	 * Model-leads-rules-explain layer (Seppo ruling 2026-12-27): when the neural
+	 * posterior clears {@link app.tuxguitar.autoqc.classify.TGNeuralGenre#LEAD_THRESHOLD}
+	 * AND the predicted genre has a TGCategory home, the model's genre replaces
+	 * the rule winner and confidence becomes the posterior itself; the rule pick
+	 * and full rationale stay visible so an agent can see what the rules would
+	 * have said. Below the gate the model only annotates. A missing/broken model
+	 * disables the layer silently - QC never fails because of it.
+	 */
+	private static void applyNeuralLayer(Result classify, TGQCSongView view) {
+		classify.ruleCategory = classify.category;
+		java.util.Map<String, Double> richness =
+			app.tuxguitar.autoqc.richness.TGRichnessMetrics.dimensions(view);
+		app.tuxguitar.autoqc.classify.TGNeuralGenre.Suggestion neural =
+			app.tuxguitar.autoqc.classify.TGNeuralGenre.suggest(classify.signals, richness);
+		classify.neuralAvailable = neural.available;
+		classify.neuralLabel = neural.label;
+		classify.neuralMaxProb = neural.maxProb;
+		classify.neuralSuggestion = neural.category;
+		if (!neural.available) {
+			return;
+		}
+		String p = String.format(java.util.Locale.US, "%.2f",
+			Double.valueOf(neural.maxProb));
+		if (neural.category != null
+				&& neural.maxProb >= app.tuxguitar.autoqc.classify.TGNeuralGenre.LEAD_THRESHOLD) {
+			classify.neuralLed = true;
+			classify.category = neural.category;
+			classify.confidence = neural.maxProb;
+			classify.rationale.add("neural model leads: " + neural.label
+				+ " (p=" + p + "); rules had said: " + classify.ruleCategory.getLabel());
+		} else if (neural.category == null && neural.maxProb >= app.tuxguitar.autoqc.classify.TGNeuralGenre.LEAD_THRESHOLD) {
+			classify.rationale.add("neural strongly suggests " + neural.label
+				+ " (p=" + p + ") but it has no AutoQC category yet - rules lead");
+		} else {
+			classify.rationale.add("neural suggestion below lead gate (" + p + " < "
+				+ app.tuxguitar.autoqc.classify.TGNeuralGenre.LEAD_THRESHOLD + "): "
+				+ neural.label + " - rules lead");
+		}
 	}
 }

@@ -14,8 +14,8 @@ import app.tuxguitar.autoqc.packs.TGCheckResult;
  */
 public class AutoQCReport {
 
-	/** v2 adds the richness dimension block to the report contract */
-	public static final String RULE_VERSION = "v2";
+	/** v3 adds the neural suggestion block (model-leads-rules-explain layer) */
+	public static final String RULE_VERSION = "v3";
 
 	private Result classify;
 	private List<TGCheckResult> checks = new ArrayList<TGCheckResult>();
@@ -94,6 +94,20 @@ public class AutoQCReport {
 				&& classify.signals.get("winner_structural_points").doubleValue() > 0 ? "structural" : "none"));
 		root.put("drumsOnly", Boolean.valueOf(classify.drumsOnly));
 		root.put("singleInstrument", Boolean.valueOf(classify.singleInstrument));
+
+		// Neural layer state: available=false means no model shipped or it failed
+		// to load (QC then runs rules-only); led=true means the posterior cleared
+		// the 0.6 gate and owns the category above.
+		Map<String, Object> neural = new LinkedHashMap<String, Object>();
+		neural.put("available", Boolean.valueOf(classify.neuralAvailable));
+		neural.put("label", classify.neuralLabel);
+		neural.put("maxProb", Double.valueOf(classify.neuralMaxProb));
+		neural.put("led", Boolean.valueOf(classify.neuralLed));
+		neural.put("suggestion", classify.neuralSuggestion == null
+			? null : classify.neuralSuggestion.getLabel());
+		neural.put("ruleCategory", classify.ruleCategory == null
+			? null : classify.ruleCategory.getLabel());
+		root.put("neural", neural);
 
 		root.put("score", Integer.valueOf(score));
 		root.put("grade", getGrade());

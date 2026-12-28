@@ -20,7 +20,8 @@
                         </resource>
                 </resources>
                 <plugins>
-                        <!-- bundle the Lua scripting runtime into the plugin jar so the
+                        <!-- bundle the Lua scripting runtime AND the ConvNetJava
+                             inference library into the plugin jar so the
                              distribution needs no extra third-party file -->
                         <plugin>
                                 <groupId>org.apache.maven.plugins</groupId>
@@ -36,6 +37,7 @@
                                                         <artifactSet>
                                                                 <includes>
                                                                         <include>org.luaj:luaj-jse</include>
+                                                                        <include>org.oululinux:convnetjava</include>
                                                                 </includes>
                                                         </artifactSet>
                                                         <transformers>
@@ -68,6 +70,11 @@
                         <groupId>org.luaj</groupId>
                         <artifactId>luaj-jse</artifactId>
                         <version>3.0</version>
+                </dependency>
+                <dependency>
+                        <groupId>org.oululinux</groupId>
+                        <artifactId>convnetjava</artifactId>
+                        <version>0.1.0-SNAPSHOT</version>
                 </dependency>
         </dependencies>
 </project>

@@ -1,0 +1,10 @@
+deployment config (2026-12-28)
+==============================
+model:      genre_model_best.txt  (BEST-epoch weights via fixed trainer)
+config:     hidden=64 epochs=160 lr=0.05 l2=0.001 batch=16 seed=1
+valAcc:     0.581 @ epoch 40  (1,067 val rows / 3,677 total; rule baseline 0.177)
+scaler:     scaler_norm.tsv (p5/p95 clamp, col1=low col3=high)
+vocab:      labels_vocab.txt (16 genres)
+gate:       maxProb >= 0.6 -> model leads; else rules explain (Seppo ruling)
+losses:     run_h32_s1.log (0.573@ep42), run_h64_s1.log (0.581@ep40)
+note:       predictions.tsv reflects FINAL weights of last run only (analysis artifact)

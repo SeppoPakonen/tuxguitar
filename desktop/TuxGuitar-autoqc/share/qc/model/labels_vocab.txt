@@ -1,0 +1,16 @@
+acoustic band
+bass lesson
+choir/acapella
+classic
+country
+drums lesson
+electronic
+game/cinematic
+guitar lesson
+hiphop/rap
+instrumental score
+jazz
+metal
+piano lesson
+pop
+rock
