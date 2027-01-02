@@ -10,7 +10,8 @@ public final class TGQCPacks {
 	private static final List<TGQCPack> ALL = new ArrayList<TGQCPack>(Arrays.<TGQCPack>asList(
 		new BandPack(),
 		new DrumsOnlyPack(),
-		new LessonsPack()
+		new LessonsPack(),
+		new FeelPack()
 	));
 
 	private TGQCPacks() {

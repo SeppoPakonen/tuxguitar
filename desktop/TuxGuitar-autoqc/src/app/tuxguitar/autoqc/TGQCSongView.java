@@ -70,6 +70,9 @@ public class TGQCSongView {
 		public int firstTempoBpm = -1;
 		public String modeTimeSignature = "";
 		public double meterCoverage;   // share of measures using the mode time signature
+		public Map<String, Integer> meterCounts = new LinkedHashMap<String, Integer>();
+		public int tripletFeelEighthMeasures;
+		public int tripletFeelSixteenthMeasures;
 		public String[] lyricTokens = new String[0];
 		public int lyricFromMeasure = 1;
 		public boolean hasLyrics;
@@ -160,6 +163,12 @@ public class TGQCSongView {
 				} catch (RuntimeException ignored) {
 					// unusual headers may lack a usable time signature; coverage simply stays partial
 				}
+				int feel = header.getTripletFeel();
+				if (feel == TGMeasureHeader.TRIPLET_FEEL_EIGHTH) {
+					info.tripletFeelEighthMeasures++;
+				} else if (feel == TGMeasureHeader.TRIPLET_FEEL_SIXTEENTH) {
+					info.tripletFeelSixteenthMeasures++;
+				}
 			}
 
 			long measureStart = 0;
@@ -222,6 +231,7 @@ public class TGQCSongView {
 			}
 			info.modeTimeSignature = bestSig;
 			info.meterCoverage = (double) best / info.measureCount;
+			info.meterCounts.putAll(meterCounts);
 		}
 
 		TGLyric lyrics = track.getLyrics();
